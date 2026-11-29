@@ -356,6 +356,7 @@ function waitForReset(dir, cfg, until) {
 }
 // 한도로 끊긴 턴을 다시 돌릴 때: 답만 하던 중이었으면 그 메시지를 다시, 아니면 계속 진행
 const nextPrompt = (st) => st.answerOnly || CONTINUE_MSG;
+const NEW_SESSION_MSG = "새 기획 대화다. docs/agents/PLANNER.md를 읽고 따른다. 이전 기획 대화의 인계 메모 .devagent/handoff.md(있으면)와 docs/PLAN.md, docs/progress.json, docs/decisions.md를 확인한 뒤 남은 작업을 이어서 진행해.";
 
 function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   const st = state(dir);
@@ -427,6 +428,12 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
       st.status = "error"; st.error = err || `종료 코드 ${code}`;
       push(st, { src: "system", kind: "error", text: `기획 담당 실행 실패: ${st.error}` });
       return;
+    }
+    if (/\[새 대화\]\s*$/.test(msg.trim())) {
+      // 기획 담당이 큰 단계가 바뀌었다고 판단해 새 대화를 요청 → 세션을 비우고 인계 메모로 새로 시작
+      st.session = {}; saveSession(st); st.continues = 0;
+      push(st, { src: "system", kind: "system", text: "기획 담당 요청: 새 기획 대화로 넘어갑니다 (인계 메모 .devagent/handoff.md)" });
+      return setTimeout(() => safeTurn(dir, cfg, NEW_SESSION_MSG, false), 1500);
     }
     if (/\[완료\]/.test(msg)) { st.status = "done"; st.continues = 0; st.answerOnly = null; push(st, { src: "system", kind: "system", text: "모든 작업 완료" }); return; }
     if (st.queue.length) { const next = st.queue.shift(); return setImmediate(() => safeTurn(dir, cfg, next, true, "deliver")); }
