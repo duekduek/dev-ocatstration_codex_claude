@@ -158,6 +158,9 @@ function fromClaude(st, src, j) {
     return saveUsage(st, "claude", conv(w.five_hour), conv(w.seven_day));
   }
   if (j.type === "assistant") {
+    // 맥락 크기: 기획 담당 본 대화(하위 에이전트 제외)의 마지막 호출 입력량
+    const u = j.message?.usage;
+    if (src === "planner" && !j.parent_tool_use_id && u && !st.replaying) st.ctxNow = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
     for (const c of j.message?.content || []) {
       if (c.type === "text" && c.text?.trim()) { if (src === "planner" && !j.parent_tool_use_id) st.lastMessage = c.text; push(st, { src, kind: "message", text: trim(c.text), sub: !!j.parent_tool_use_id }); }
       else if (c.type === "thinking" && c.thinking) push(st, { src, kind: "thinking", text: trim(c.thinking, 600) });
@@ -358,6 +361,50 @@ function waitForReset(dir, cfg, until) {
 const nextPrompt = (st) => st.answerOnly || CONTINUE_MSG;
 const NEW_SESSION_MSG = "새 기획 대화다. docs/agents/PLANNER.md를 읽고 따른다. 이전 기획 대화의 인계 메모 .devagent/handoff.md(있으면)와 docs/PLAN.md, docs/progress.json, docs/decisions.md를 확인한 뒤 남은 작업을 이어서 진행해.";
 
+// ---------- 기획 대화 크기 관리: 커지면 자동으로 새 대화 ----------
+// 설정 cfg.contextRotate = false 로 끔. 값은 토큰 / 분.
+const ROTATE_DEF = { softTokens: 250000, hardTokens: 400000, idleMinutes: 60, idleMinTokens: 100000 };
+const rotCfg = (cfg) => cfg.contextRotate === false ? null : { ...ROTATE_DEF, ...(cfg.contextRotate || {}) };
+const ctxFile = (st) => path.join(devDir(st.dir), "context.json");
+const loadCtx = (st) => readJson(ctxFile(st), {});
+const saveCtx = (st, c) => { try { fs.writeFileSync(ctxFile(st), JSON.stringify(c)); } catch {} };
+const man = (n) => `${Math.round(n / 10000)}만`;
+// Codex는 exec --json 스트림에 호출별 크기가 없어 세션 기록(rollout)의 마지막 token_count를 읽는다
+function codexCtx(threadId) {
+  if (!threadId || !/^[\w-]+$/.test(threadId)) return 0;
+  const r = spawnSync("docker", ["run", "--rm", "-v", "devagent-codex-home:/h", "alpine", "sh", "-c",
+    `f=$(find /h/sessions -name "*${threadId}*.jsonl" 2>/dev/null | head -1); [ -n "$f" ] && grep '"last_token_usage"' "$f" | tail -1`], { encoding: "utf8", timeout: 30000 });
+  const m = /"last_token_usage":\{"input_tokens":(\d+)/.exec(r.stdout || "");
+  return m ? +m[1] : 0;
+}
+// 턴이 끝날 때 크기 기록 (모르면 0 → 자동 전환 안 함, 기획 담당 판단에 맡김)
+function recordCtx(st, tool) {
+  const id = sessionFor(st, tool);
+  const tokens = tool === "codex" ? codexCtx(id) : st.ctxNow || 0;
+  const prev = loadCtx(st);
+  const c = { tool, id, tokens: tokens || (prev.id === id ? prev.tokens : 0), at: Date.now(), last: trim(st.lastMessage || "", 3000) };
+  saveCtx(st, c); st.ctxNow = 0;
+  return c;
+}
+// 새 대화 첫 메시지: 인계 메모 + 직전 마지막 메시지 + 최근 질의
+function newSessionMsg(st, why) {
+  const c = loadCtx(st);
+  const qa = loadQa(st).filter((e) => e.q).slice(-5)
+    .map((e) => `- 질의: ${trim(e.q, 400)}\n  답: ${e.answer ? trim(e.answer, 600) : "(아직 답 없음 — 이번 대화에서 답해 줘)"}`).join("\n");
+  return [NEW_SESSION_MSG, `(새 대화로 넘어온 이유: ${why})`,
+    c.last ? `\n[이전 기획 대화의 마지막 메시지]\n${c.last}` : "",
+    qa ? `\n[최근 사용자 질의와 답변 — 사용자 지시는 계속 지킨다]\n${qa}` : ""].filter(Boolean).join("\n");
+}
+function rotateSession(st, why) {
+  st.session = {}; saveSession(st); st.continues = 0; st.rotateAsked = false; st.rotateForce = 0; st.pendingNote = "";
+  const c = loadCtx(st); saveCtx(st, { ...c, id: null, tokens: 0 });
+  push(st, { src: "system", kind: "system", text: `새 기획 대화로 전환: ${why}` });
+}
+const HANDOFF_ASK = (n, now) => `[devagent 알림] 기획 대화 맥락이 약 ${man(n)} 토큰으로 커졌다. 호출마다 이만큼 다시 읽어 사용량이 크다. ${now
+  ? "**지금 바로** 새 대화로 넘어간다: 진행 중 작업 상태를 progress.json에 기록하고(개발 세션 id·worktree 경로·남은 일 포함)"
+  : "지금 phase를 마치는 대로(개발 담당·worktree 작업이 끝난 경계에서) 새 대화로 넘어간다: PLAN.md·progress.json·decisions.md를 최신으로 맞추고 커밋한 뒤"} .devagent/handoff.md를 아래 항목으로 쓰고 메시지 마지막 줄에 [새 대화]를 써라.
+handoff.md 필수 항목: 1) 현재 phase와 남은 일 2) 사용자 지시·취향·결정(질의로 받은 것 포함) 3) 시도했다가 버린 방법과 이유 4) 진행 중 작업(개발 세션 id, worktree) 5) 답하지 못한 질의.`;
+
 function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   const st = state(dir);
   if (st.proc) throw new Error("이미 실행 중입니다");
@@ -370,6 +417,16 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   if (wait) { if (qa) { st.queue.unshift(raw); const e = st.qa.find((x) => x.id === st.qaActive); if (e) e.status = "queued"; st.qaActive = null; saveQa(st); } else if (user) st.queue.unshift(prompt); waitForReset(dir, cfg, wait); return st; }
   clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null;
   const eff = fallback.effective(cfg);
+  // 오래 쉬어 캐시가 사라진 큰 대화는 다시 올리지 않고 새 대화로 시작 (인계: 마지막 메시지·최근 질의·문서)
+  const rc = rotCfg(cfg);
+  if (rc && sessionFor(st, eff.planner.tool)) {
+    const c = loadCtx(st), idle = Date.now() - (c.at || Date.now());
+    if (c.id === sessionFor(st, eff.planner.tool) && c.tokens >= rc.idleMinTokens && idle >= rc.idleMinutes * 60000) {
+      const why = `${Math.round(idle / 60000)}분 쉬어 캐시가 사라진 큰 대화(약 ${man(c.tokens)} 토큰)`;
+      rotateSession(st, why);
+      prompt = `${newSessionMsg(st, why)}\n\n[이번 요청]\n${prompt}`;
+    }
+  }
   if (eff.planner.swappedFrom && eff.planner.tool !== (st.applied?.planner || cfg.planner.tool))
     push(st, { src: "system", kind: "system", text: `기획 담당: ${TOOL_NAME[eff.planner.swappedFrom]} 한도 소진 → ${TOOL_NAME[eff.planner.tool]}로 전환` });
   if (eff.developer.swappedFrom && eff.developer.tool !== (st.applied?.developer || cfg.developer.tool))
@@ -377,6 +434,7 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   st.cfgTools = { planner: cfg.planner.tool, developer: cfg.developer.tool };
   const note = swapNote(st, cfg, eff);
   if (note) prompt = `${note}\n\n${prompt}`;
+  if (st.pendingNote) { prompt = `${st.pendingNote}\n\n${prompt}`; st.pendingNote = ""; }
   st.limitHit = null;
   const { args, name } = buildArgs(eff, st, prompt, build);
   if (build) push(st, { src: "system", kind: "system", text: "컨테이너 준비 중 (Dockerfile이 바뀌었으면 이미지를 다시 빌드합니다)" });
@@ -429,12 +487,25 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
       push(st, { src: "system", kind: "error", text: `기획 담당 실행 실패: ${st.error}` });
       return;
     }
-    if (/\[새 대화\]\s*$/.test(msg.trim())) {
-      // 기획 담당이 큰 단계가 바뀌었다고 판단해 새 대화를 요청 → 세션을 비우고 인계 메모로 새로 시작
-      st.session = {}; saveSession(st); st.continues = 0;
-      push(st, { src: "system", kind: "system", text: "기획 담당 요청: 새 기획 대화로 넘어갑니다 (인계 메모 .devagent/handoff.md)" });
-      return setTimeout(() => safeTurn(dir, cfg, NEW_SESSION_MSG, false), 1500);
+    const ctx = code === 0 || msg ? recordCtx(st, eff.planner.tool) : loadCtx(st);
+    if (/\[새 대화\]\s*$/.test(msg.trim()) || st.rotateForce) {
+      // 기획 담당이 새 대화를 요청했거나, 상한을 넘어 강제로 인계를 시킨 턴 → 세션을 비우고 인계 메모로 새로 시작
+      const why = st.rotateForce ? `맥락 상한 초과(약 ${man(st.rotateForce)} 토큰)` : `기획 담당 요청${ctx.tokens ? ` (맥락 약 ${man(ctx.tokens)} 토큰)` : ""}`;
+      st.rotateForce = 0;
+      rotateSession(st, `${why} · 인계 메모 .devagent/handoff.md`);
+      return setTimeout(() => safeTurn(dir, cfg, newSessionMsg(st, why), false), 1500);
     }
+    // 크기 기준: 넘으면 다음 계속 진행 때 phase 경계에서 넘어가라고 알리고, 상한이면 지금 바로 인계시킨다
+    const rc2 = rotCfg(cfg);
+    let ctxNote = "";
+    if (rc2 && ctx.tokens >= rc2.hardTokens && !/\[(완료|질문)\]/.test(msg)) {
+      st.rotateForce = ctx.tokens; ctxNote = HANDOFF_ASK(ctx.tokens, true);
+      push(st, { src: "system", kind: "system", text: `기획 대화 맥락 약 ${man(ctx.tokens)} 토큰 — 상한 초과, 인계 메모를 쓰고 새 대화로 넘어갑니다` });
+    } else if (rc2 && ctx.tokens >= rc2.softTokens && !st.rotateAsked) {
+      st.rotateAsked = true; ctxNote = HANDOFF_ASK(ctx.tokens, false);
+      push(st, { src: "system", kind: "system", text: `기획 대화 맥락 약 ${man(ctx.tokens)} 토큰 — phase 경계에서 새 대화로 넘어가도록 알림` });
+    }
+    if (ctxNote) st.pendingNote = ctxNote; // 다음 턴(계속 진행·질의) 앞에 붙인다
     if (/\[완료\]/.test(msg)) { st.status = "done"; st.continues = 0; st.answerOnly = null; push(st, { src: "system", kind: "system", text: "모든 작업 완료" }); return; }
     if (st.queue.length) { const next = st.queue.shift(); return setImmediate(() => safeTurn(dir, cfg, next, true, "deliver")); }
     if (/\[질문\]/.test(msg)) { st.answerOnly = null; st.status = "waiting"; push(st, { src: "system", kind: "system", text: "기획 담당이 답변을 기다립니다" }); return; }
@@ -535,6 +606,7 @@ function reset(dir) {
   const st = state(dir);
   if (st.proc) throw new Error("실행 중에는 새 대화를 시작할 수 없습니다");
   st.session = {}; saveSession(st); st.status = "idle"; st.continues = 0;
+  st.rotateAsked = false; st.rotateForce = 0; st.pendingNote = ""; saveCtx(st, { ...loadCtx(st), id: null, tokens: 0 });
   push(st, { src: "system", kind: "system", text: "새 대화로 시작합니다 (진행 기록 파일은 유지)" });
   return st;
 }
