@@ -42,9 +42,21 @@ function loadStats(st) {
 }
 const saveStats = (st) => { try { fs.writeFileSync(path.join(devDir(st.dir), "stats.json"), JSON.stringify(st.stats)); } catch {} };
 // 토큰 사용 보고: Claude result.usage / Codex turn.completed.usage
-function addTokens(cur, u, tool) {
+// Codex turn.completed.usage는 대화(thread) 누적값 → 같은 thread의 직전 값을 빼서 이번 턴 양만 센다
+function codexDelta(st, threadId, u) {
+  if (!threadId || !st) return u;
+  const f = path.join(devDir(st.dir), "codex-cum.json"), cum = readJson(f, {}), p = cum[threadId];
+  const now = { i: u.input_tokens || 0, c: u.cached_input_tokens || 0, o: u.output_tokens || 0 };
+  cum[threadId] = { ...now, at: Date.now() };
+  const ids = Object.keys(cum).sort((a, b) => cum[b].at - cum[a].at).slice(0, 200); // 오래된 thread 정리
+  try { fs.writeFileSync(f, JSON.stringify(Object.fromEntries(ids.map((k) => [k, cum[k]])))); } catch {}
+  if (!p && threadId === st.resumedThread) return { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 };
+  if (!p || now.i < p.i) return u;
+  return { input_tokens: now.i - p.i, cached_input_tokens: Math.max(0, now.c - p.c), output_tokens: Math.max(0, now.o - p.o) };
+}
+function addTokens(cur, u, tool, st, threadId) {
   if (!cur || !u) return;
-  if (tool === "codex") { const c = u.cached_input_tokens || 0; cur.in += Math.max(0, (u.input_tokens || 0) - c); cur.cached += c; }
+  if (tool === "codex") { u = codexDelta(st, threadId, u); const c = u.cached_input_tokens || 0; cur.in += Math.max(0, (u.input_tokens || 0) - c); cur.cached += c; }
   else { cur.in += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0); cur.cached += u.cache_read_input_tokens || 0; }
   cur.out += u.output_tokens || 0; cur.counted = true;
 }
@@ -56,9 +68,60 @@ function sessEnd(st, src, cur, ms, note) {
   tot.ms += ms; tot.in += cur.in; tot.out += cur.out; tot.cached += cur.cached; tot.n++;
   saveStats(st);
   push(st, { src, kind: "session", tool: cur.tool, ms, in: cur.in, out: cur.out, cached: cur.cached, counted: !!cur.counted, note, text: `${ROLE_KO[src]} 세션 종료` });
+  if (cur.counted) try { tokenWatch(st, src, cur, ms); } catch {}
+}
+
+// ---------- 토큰 급증 감시 ----------
+// 비용 환산: 새 입력(캐시 쓰기 포함) 1, 캐시 읽기 0.1, 출력 5
+const weigh = (x) => Math.round(x.in + x.cached * 0.1 + x.out * 5);
+const SPIKE_X = 3, SPIKE_MIN = 300000, HIST = 40;
+function spikeCauses(st, src, cur, ms) {
+  const c = [];
+  const fresh = cur.in / Math.max(1, cur.in + cur.cached);
+  if (src === "planner" && cur.idleMin != null && cur.idleMin >= 5 && fresh > 0.3) c.push(`${cur.idleMin}분 쉬다 재개 — 캐시가 사라져 맥락을 다시 올림`);
+  else if (fresh > 0.5 && cur.in > 100000) c.push("캐시를 거의 못 씀(새 대화 시작·맥락 변경)");
+  const ctx = src === "planner" ? st.ctxNow || loadCtx(st).tokens || 0 : 0;
+  if (ctx >= 200000) c.push(`기획 대화 맥락이 큼(약 ${man(ctx)} 토큰)`);
+  if (ms > 30 * 60000) c.push(`오래 돎(${Math.round(ms / 60000)}분) — 호출 횟수가 많음`);
+  if (cur.out * 5 > weigh(cur) * 0.4) c.push("출력이 많음(긴 코드·문서 작성)");
+  if (!c.length && cur.cached > 5000000) c.push("호출 횟수가 많음(테스트·빌드 로그 반복 확인, 재시도 등)");
+  return c.length ? c : ["원인 추정 불가 — 세션 로그 확인 필요"];
+}
+function tokenWatch(st, src, cur, ms) {
+  const w = weigh(cur), stats = loadStats(st);
+  const hist = (stats.hist ||= {})[src] ||= [];
+  const sorted = [...hist].sort((a, b) => a - b), med = sorted[sorted.length >> 1] || 0;
+  const spike = hist.length >= 5 && w >= SPIKE_MIN && w >= med * SPIKE_X;
+  hist.push(w); if (hist.length > HIST) hist.splice(0, hist.length - HIST);
+  saveStats(st);
+  const rec = { ts: Date.now(), src, tool: cur.tool, min: Math.round(ms / 60000), in: cur.in, cached: cur.cached, out: cur.out, w, med, spike };
+  if (spike) {
+    rec.causes = spikeCauses(st, src, cur, ms);
+    push(st, { src: "system", kind: "system", text: `⚠ 토큰 급증: ${ROLE_KO[src]} 턴 환산 약 ${man(w)} (최근 중간값의 ${Math.round(w / Math.max(1, med))}배) · ${rec.causes.join(" / ")}` });
+  }
+  const f = path.join(devDir(st.dir), "token-log.jsonl");
+  try { fs.appendFileSync(f, JSON.stringify(rec) + "\n"); } catch {}
+  tokenReport(st, f);
+}
+// 오늘(로컬 날짜) 기준 요약 보고서 .devagent/token-report.md
+function tokenReport(st, f) {
+  const day = new Date().toDateString();
+  let rows = [];
+  try { rows = fs.readFileSync(f, "utf8").trim().split("\n").slice(-2000).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((r) => r && new Date(r.ts).toDateString() === day); } catch { return; }
+  const sum = (a, k) => a.reduce((s, r) => s + (r[k] || 0), 0);
+  const by = (s) => rows.filter((r) => r.src === s);
+  const line = (r) => `| ${new Date(r.ts).toTimeString().slice(0, 5)} | ${ROLE_KO[r.src]} | ${r.tool} | ${r.min}분 | ${man(r.w)} | ${r.spike ? "⚠ " : ""}${(r.causes || []).join(" / ")} |`;
+  const md = [`# 토큰 사용 보고 (${new Date().toLocaleDateString("ko-KR")})`, "",
+    "환산 = 새 입력 + 캐시 읽기×0.1 + 출력×5 (실제 사용량 비중에 가깝게 맞춘 값)", "",
+    `- 전체 턴 ${rows.length}개 · 환산 합계 약 ${man(sum(rows, "w"))} · 급증 ${rows.filter((r) => r.spike).length}회`,
+    ...["planner", "developer"].map((s) => `- ${ROLE_KO[s]}: ${by(s).length}턴 · 환산 약 ${man(sum(by(s), "w"))}`), "",
+    "## 큰 턴 상위 10", "", "| 시각 | 담당 | 도구 | 시간 | 환산 | 급증·원인 |", "|---|---|---|---|---|---|",
+    ...[...rows].sort((a, b) => b.w - a.w).slice(0, 10).map(line), ""].join("\n");
+  try { fs.writeFileSync(path.join(devDir(st.dir), "token-report.md"), md); } catch {}
 }
 // 개발 담당 세션 추적 (dev.jsonl): 시작/끝
 function devTrack(st, j) {
+  if (j.type === "thread.started") st.devThread = j.thread_id;
   if (st.replaying) return;
   st.devLast = Date.now();
   const startEv = (j.type === "system" && j.subtype === "init") || j.type === "turn.started";
@@ -68,7 +131,7 @@ function devTrack(st, j) {
   if (startEv) st.devBusy = true;
   if (endEv) {
     if (!st.devCur) st.devCur = sessStart(tool);
-    addTokens(st.devCur, j.usage, tool);
+    addTokens(st.devCur, j.usage, tool, st, st.devThread);
     sessEnd(st, "developer", st.devCur, j.duration_ms, j.type === "turn.failed" || j.is_error ? "오류" : null);
     st.devCur = null; st.devBusy = false;
   }
@@ -195,7 +258,7 @@ function feed(st, src, tool, line) {
   if (src === "developer") devTrack(st, j);
   else if (src === "planner") {
     if (j.type === "result") addTokens(st.planCur, j.usage, "claude");
-    else if (j.type === "turn.completed") addTokens(st.planCur, j.usage, "codex");
+    else if (j.type === "turn.completed") addTokens(st.planCur, j.usage, "codex", st, sessionFor(st, "codex"));
     // 기획 담당이 개발 명령을 실행하기 시작 → 개발 담당 작업 중으로 본다 (dev.jsonl 첫 줄이 나오기 전 틈)
     if (/dev\.jsonl/.test(line) && /"(command_execution|tool_use)"/.test(line) && /item\.started|"assistant"/.test(line)) { st.devBusy = true; st.devLast = Date.now(); }
   }
@@ -368,7 +431,7 @@ const rotCfg = (cfg) => cfg.contextRotate === false ? null : { ...ROTATE_DEF, ..
 const ctxFile = (st) => path.join(devDir(st.dir), "context.json");
 const loadCtx = (st) => readJson(ctxFile(st), {});
 const saveCtx = (st, c) => { try { fs.writeFileSync(ctxFile(st), JSON.stringify(c)); } catch {} };
-const man = (n) => `${Math.round(n / 10000)}만`;
+const man = (n) => n >= 10000 ? `${Math.round(n / 10000).toLocaleString()}만` : `${Math.round(n / 1000)}천`;
 // Codex는 exec --json 스트림에 호출별 크기가 없어 세션 기록(rollout)의 마지막 token_count를 읽는다
 function codexCtx(threadId) {
   if (!threadId || !/^[\w-]+$/.test(threadId)) return 0;
@@ -445,6 +508,8 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   if (existing) spawnSync("docker", ["rm", "-f", name], { encoding: "utf8" }); // 끝난 채 남은 컨테이너만 정리
   st.status = "running"; st.error = null; st.startedAt = Date.now(); st.lastMessage = ""; st.containerName = name;
   st.cfg = cfg; st.planCur = sessStart(eff.planner.tool);
+  st.resumedThread = sessionFor(st, "codex"); // 이어가는 Codex 대화: 기준값이 없으면 이번엔 기준만 잡는다
+  { const c = loadCtx(st); st.planCur.idleMin = c.at ? Math.round((Date.now() - c.at) / 60000) : null; }
   // stdin을 닫아야 함: codex exec는 stdin이 파이프면 끝날 때까지 기다렸다가 프롬프트에 덧붙인다
   const proc = spawn("docker", args, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
   st.proc = proc;
