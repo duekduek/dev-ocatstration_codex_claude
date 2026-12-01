@@ -121,6 +121,7 @@ function tokenReport(st, f) {
 }
 // 개발 담당 세션 추적 (dev.jsonl): 시작/끝
 function devTrack(st, j) {
+  st.devTool = /^(system|assistant|user|result|rate_limit_event|stream_event)$/.test(j.type) ? "claude" : "codex";
   if (j.type === "thread.started") st.devThread = j.thread_id;
   if (st.replaying) return;
   st.devLast = Date.now();
@@ -172,6 +173,9 @@ function push(st, ev) {
   if (st.qaActive && ev.src === "planner" && ev.kind === "message" && !ev.sub && /\[답변\]/.test(ev.text || "")) {
     return qaAnswer(st, ev.text.slice(ev.text.indexOf("[답변]") + 4));
   }
+  // 실제로 말한 도구를 표시 (한도로 임시 전환된 경우 설정과 다를 수 있다)
+  if (!ev.tool && ev.src === "planner") ev.tool = st.planCur?.tool || st.applied?.planner;
+  else if (!ev.tool && ev.src === "developer") ev.tool = st.devTool;
   ev.ts = ev.ts || Date.now();
   ev.seq = ++st.seq;
   st.events.push(ev);
