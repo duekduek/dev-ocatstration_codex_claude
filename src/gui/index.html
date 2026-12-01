@@ -435,8 +435,18 @@ function inline(s) {
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[i])}</code>`);
+  s = s.replace(/(^|[\s(（:：])(\/[a-z][\w-]*(?:\/[\w:-]+)*\/?(?:\?[\w=&%-]+)?)(?=$|[\s),.，。)）:]|[가-힣])/g, (m, pre, p) => appPath(p) ? `${pre}${appLink(p, esc(p))}` : m);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => appPath(codes[i]) ? appLink(codes[i], `<code>${esc(codes[i])}</code>`) : `<code>${esc(codes[i])}</code>`);
 }
+// 앱 화면 경로(/dev/drafts 등)를 미리보기 주소 링크로: 이 PC면 localhost:5173, Tailscale 주소로 들어왔으면 같은 호스트의 :8443
+const NOT_APP = /^\/(workspace|tmp|usr|etc|home|var|opt|bin|sbin|proc|sys|root|mnt|h|api)(\/|$)|^\/dev\/(null|shm|stdout|stderr|tty|zero|u?random)\b/;
+function appPath(p) { return /^\/[a-z][\w-]*(\/[\w:-]+)*\/?(\?[\w=&%-]+)?$/.test(p) && !NOT_APP.test(p) && !/\.[a-z0-9]{1,5}$/i.test(p.split("?")[0]); }
+function previewBase() {
+  if (cfgCache && cfgCache.previewUrl) return cfgCache.previewUrl.replace(/\/$/, "");
+  const h = location.hostname;
+  return /^(localhost|127\.0\.0\.1|\[::1\])$/.test(h) ? "http://localhost:5173" : `https://${h}:8443`;
+}
+function appLink(p, label) { return `<a href="${esc(previewBase() + p)}" target="_blank" rel="noopener" title="${esc(previewBase() + p)}">${label}</a>`; }
 function md(src) {
   const L = src.replace(/\r\n?/g, "\n").split("\n");
   let out = "", i = 0;
@@ -780,13 +790,14 @@ function setStartLabel() {
   $("btnStart").textContent = allDone ? "▶ 추가 작업 요청" : cur ? `▶ 이어서 진행 (${cur.id ? "Phase " + cur.id : esc(cur.title)}부터)` : lastRun && lastRun.session && lastRun.session.id ? "▶ 이어하기" : "▶ 개발 시작";
 }
 const TOOLNAME = () => ({ planner: cfgCache ? (cfgCache.planner.tool === "claude" ? "Claude" : "Codex") : "기획", developer: cfgCache ? (cfgCache.developer.tool === "codex" ? "Codex" : "Claude") : "개발" });
-const WHO = (src) => src === "planner" ? `기획 · ${TOOLNAME().planner}` : src === "developer" ? `개발 · ${TOOLNAME().developer}` : src === "user" ? "나" : "";
+const TOOL_LABEL = { claude: "Claude", codex: "Codex" };
+const WHO = (src, tool) => { const t = TOOL_LABEL[tool]; return src === "planner" ? `기획 · ${t || TOOLNAME().planner}` : src === "developer" ? `개발 · ${t || TOOLNAME().developer}` : src === "user" ? "나" : ""; };
 const RUN_LABEL = { idle: ["대기", ""], running: ["작업 중", "running"], waiting: ["답변 기다리는 중", "waiting"], limit: ["한도 초기화 대기", "waiting"], starting: ["Docker 켜는 중", "running"], done: ["완료", "done"], error: ["오류", "error"] };
 
 function evHtml(e) {
   const detail = $("showDetail").checked, dev = $("showDev").checked;
   if (e.src === "developer" && !dev) return "";
-  const who = WHO(e.src);
+  const who = WHO(e.src, e.tool);
   // 개발 → 기획 질문 / 기획 → 개발 답변은 눈에 띄게
   if (e.kind === "message" && e.src === "developer" && /\[기획 질문\]/.test(e.text || "")) {
     if (!dev) return "";
@@ -812,7 +823,7 @@ function evHtml(e) {
     case "subagent": return `<div class="ev line"><span class="ic">⑂</span><span class="tx">${esc(e.text)}</span><span class="src">${esc(who)}</span></div>`;
     case "todo": return `<div class="ev"><div class="who">${esc(who)} · 할 일</div><ul class="todo">${(e.items || []).map((t) => `<li class="${t.done ? "muted" : ""}">${t.done ? "☑" : "☐"} ${esc(t.text)}</li>`).join("")}</ul></div>`;
     case "error": return `<div class="ev err"><div class="bubble">⚠ ${esc(e.text)}</div></div>`;
-    case "session": return `<div class="ev sys">— ${esc(WHO(e.src))} 세션 ${e.note ? esc(e.note) : "종료"} · ${fmtDur(e.ms)} · ${e.counted ? fmtTok(e) : "토큰 미집계"} · ${new Date(e.ts).toLocaleTimeString()} —</div>`;
+    case "session": return `<div class="ev sys">— ${esc(WHO(e.src, e.tool))} 세션 ${e.note ? esc(e.note) : "종료"} · ${fmtDur(e.ms)} · ${e.counted ? fmtTok(e) : "토큰 미집계"} · ${new Date(e.ts).toLocaleTimeString()} —</div>`;
     case "qa-sent": return `<div class="ev sys">— 💬 질의 ${e.queued ? "대기열에 추가" : "전달"}: ${esc((e.text || "").slice(0, 60))} · <span class="qa-link" onclick="showTab('qa')">질의 탭</span> —</div>`;
     case "qa-answer": return `<div class="ev sys">— ✅ 질의 답변 도착 · <span class="qa-link" onclick="showTab('qa')">질의 탭에서 보기</span> · ${new Date(e.ts).toLocaleTimeString()} —</div>`;
     case "system": return `<div class="ev sys">— ${esc(e.text)} · ${new Date(e.ts).toLocaleTimeString()} —</div>`;
@@ -893,7 +904,7 @@ function renderRun(v) {
   lastRun = v; setStartLabel();
   const c = v.current;
   $("now").innerHTML = c && v.status === "running"
-    ? `<span class="who">${esc(WHO(c.src))}</span><span class="what" title="${esc(c.path || c.text)}">${c.kind === "file" ? "✎ " : c.kind === "reading" ? "👁 " : "› "}${esc(c.path || c.text)}</span><span class="muted">${ago(c.ts)}</span>`
+    ? `<span class="who">${esc(WHO(c.src, c.tool))}</span><span class="what" title="${esc(c.path || c.text)}">${c.kind === "file" ? "✎ " : c.kind === "reading" ? "👁 " : "› "}${esc(c.path || c.text)}</span><span class="muted">${ago(c.ts)}</span>`
     : `<span class="who">지금</span><span class="what muted">${v.status === "running" ? "생각 중…" : "작업 없음"}</span>`;
 }
 async function pollRun() {
