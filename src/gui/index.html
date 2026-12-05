@@ -39,6 +39,12 @@
   .meter.mid .bar span { background: #f59f00; } .meter.low .bar span { background: var(--bad); }
   .meter.out .lbl b { color: var(--bad); }
   .usage { cursor: pointer; position: relative; }
+  .sys { display: flex; gap: 14px; }
+  .sys .meter { min-width: 120px; }
+  .ts-links { display: flex; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  .ts-links::before { content: "Tailscale"; color: var(--muted); align-self: center; }
+  .ts-links a { padding: 3px 8px; border-radius: 999px; background: var(--soft); color: var(--text); text-decoration: none; white-space: nowrap; }
+  .ts-links a:hover { background: var(--accent); color: #fff; }
   .usage.refreshing::after { content: "갱신 중…"; position: absolute; right: 0; top: -14px; font-size: 11px; color: var(--accent); }
   .limit-warn { background: var(--bad-soft); color: var(--bad); border-radius: 10px; padding: 8px 12px; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
   .tabs { max-width: 1280px; margin: 0 auto; padding: 0 20px; display: flex; gap: 4px; }
@@ -222,6 +228,8 @@
       <button class="small" id="load">불러오기</button>
     </div>
     <div class="usage" id="usage" title="남은 사용량 (로그인된 계정 기준) · 클릭하면 새로고침"></div>
+    <div class="sys" id="sys" title="이 PC의 CPU·메모리 사용량 (3초마다)"></div>
+    <div class="ts-links" id="tsLinks" hidden title="Tailscale 접속 주소 (같은 계정으로 로그인한 기기에서 열림)"></div>
   </div>
   <nav class="tabs" role="tablist">
     <button data-tab="run" class="on">진행</button>
@@ -973,6 +981,23 @@ async function loadUsage(force) {
 }
 $("usage").onclick = () => { $("usage").style.opacity = .5; loadUsage(true).finally(() => $("usage").style.opacity = 1); };
 setInterval(() => { if (!document.hidden) loadUsage(); }, 60000);
+
+// ---------- 이 PC 상태(CPU·메모리)와 Tailscale 주소 ----------
+const TS_LABEL = { gui: "devagent", preview: "미리보기", pilot: "시범 서버", other: "기타" };
+async function loadSys() {
+  try {
+    const s = await api(`/api/sys`);
+    const gb = (n) => (n / 1073741824).toFixed(1);
+    const memPct = Math.round(100 * s.memUsed / s.memTotal);
+    const m = (lbl, pct, txt) => { const cls = pct == null ? "" : pct >= 90 ? "low" : pct >= 70 ? "mid" : ""; return `<div class="meter ${cls}"><div class="lbl">${lbl}<b>${esc(txt)}</b></div><div class="bar"><span style="width:${pct ?? 0}%"></span></div></div>`; };
+    $("sys").innerHTML = m(`CPU (${s.cores}코어)`, s.cpu, s.cpu == null ? "…" : s.cpu + "%") + m("메모리", memPct, `${gb(s.memUsed)} / ${gb(s.memTotal)}GB`);
+    $("tsLinks").innerHTML = (s.ts || []).sort((a, b) => ["gui", "preview", "pilot", "other"].indexOf(a.kind) - ["gui", "preview", "pilot", "other"].indexOf(b.kind))
+      .map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener" title="${esc(l.url)} → 이 PC :${l.port}${l.public ? " (Funnel: 인터넷 공개)" : " (내 Tailscale 기기만)"}">${esc(TS_LABEL[l.kind])}${l.public ? " 🌐" : ""}</a>`).join("");
+    $("tsLinks").hidden = !(s.ts || []).length;
+  } catch {}
+}
+loadSys();
+setInterval(() => { if (!document.hidden) loadSys(); }, 3000);
 
 // ---------- 시작 ----------
 (async () => {
