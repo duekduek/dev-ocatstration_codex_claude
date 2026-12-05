@@ -54,6 +54,8 @@ function serve({ dir, port }) {
           else return send(res, 400, { error: "unknown action" });
           return send(res, 200, R.view(d, Number(q.since) || 0));
         }
+        case "/api/sys":
+          return send(res, 200, require("../sysinfo").sysinfo(Number(port)));
         case "/api/usage":
           return send(res, 200, require("../runner").usage(d, q.force === "1"));
         case "/api/progress":
