@@ -394,6 +394,8 @@ function clearLimit(tool) {
 // 막힌 것으로 기록된 도구를 실제로 확인 → 풀린 도구 목록
 async function verifyLimits(dir, st) {
   const freed = [];
+  // 한도 확인 전에 PC의 더 최근 Codex 로그인(새 플랜 등)을 반영
+  if (fallback.exhaustedUntil("codex")) require("./core").syncCodexLogin({ force: true, log: (t) => st && push(st, { src: "system", kind: "system", text: t }) });
   for (const t of ["codex", "claude"]) {
     if (!fallback.exhaustedUntil(t)) continue;
     if (await toolAvailable(dir, t)) { clearLimit(t); freed.push(t); push(st, { src: "system", kind: "system", text: `${TOOL_NAME[t]} 실제 확인: 사용 가능 → 한도 기록을 지우고 이어서 진행합니다` }); }
@@ -506,6 +508,7 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   const { args, name } = buildArgs(eff, st, prompt, build);
   if (build) push(st, { src: "system", kind: "system", text: "컨테이너 준비 중 (Dockerfile이 바뀌었으면 이미지를 다시 빌드합니다)" });
   require("./core").ensureVolumes();
+  if (eff.planner.tool === "codex" || eff.developer.tool === "codex") require("./core").syncCodexLogin({ log: (t) => push(st, { src: "system", kind: "system", text: t }) });
   const ps = spawnSync("docker", ["ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.State}}"], { encoding: "utf8" });
   const existing = (ps.stdout || "").trim();
   if (existing === "running") throw new Error("이 프로젝트의 기획 담당이 이미 다른 곳(다른 GUI 서버나 창)에서 실행 중입니다. 그쪽에서 중지한 뒤 다시 시도하세요.");

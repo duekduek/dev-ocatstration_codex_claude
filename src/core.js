@@ -152,6 +152,29 @@ const HOST_FILES = {
   codex: { file: () => path.join(os.homedir(), ".codex", "auth.json"), dest: "~/.codex/auth.json" },
   // Claude는 가져오지 않는다: 로그인 토큰이 사용처마다 갱신(회전)돼서 복사본은 곧 만료되고 갱신도 안 됨 → 컨테이너에서 직접 로그인
 };
+// PC의 Codex 로그인이 컨테이너 것보다 최근이면(플랜 변경·다시 로그인 등) 컨테이너로 다시 가져온다.
+// 비교는 auth.json의 last_refresh만 본다(토큰 값은 읽어 출력하지 않음). 이전 파일은 auth.json.bak 로 남긴다.
+let lastLoginSync = 0;
+function syncCodexLogin({ force = false, log = () => {} } = {}) {
+  if (!force && Date.now() - lastLoginSync < 10 * 60000) return false;
+  lastLoginSync = Date.now();
+  const src = HOST_FILES.codex.file();
+  if (!fs.existsSync(src)) return false;
+  let hostAt;
+  try { hostAt = Date.parse(JSON.parse(fs.readFileSync(src, "utf8")).last_refresh); } catch { return false; }
+  if (!hostAt) return false;
+  ensureVolumes();
+  const r = spawnSync("docker", ["run", "--rm", "-v", "devagent-codex-home:/h", "alpine", "sh", "-c",
+    "grep -o '\"last_refresh\": *\"[^\"]*\"' /h/auth.json 2>/dev/null | head -1"], { encoding: "utf8", timeout: 30000 });
+  const m = /"last_refresh": *"([^"]+)"/.exec(r.stdout || "");
+  const boxAt = m ? Date.parse(m[1]) : 0;
+  if (boxAt && hostAt <= boxAt) return false;
+  const c = spawnSync("docker", ["run", "--rm", "-v", "devagent-codex-home:/h", "-v", `${src}:/tmp/host-login:ro`, "alpine", "sh", "-c",
+    "[ -f /h/auth.json ] && cp /h/auth.json /h/auth.json.bak; cp /tmp/host-login /h/auth.json && chown 1000:1000 /h/auth.json && chmod 600 /h/auth.json"], { encoding: "utf8", timeout: 30000 });
+  const ok = c.status === 0;
+  log(ok ? "PC의 Codex 로그인이 더 최근이라 컨테이너로 다시 가져왔습니다 (플랜 변경·재로그인 반영)" : "Codex 로그인 다시 가져오기 실패");
+  return ok;
+}
 function hostLogins() {
   const out = {};
   for (const [k, v] of Object.entries(HOST_FILES)) out[k] = fs.existsSync(v.file());
@@ -277,6 +300,6 @@ function openTerminal(dir, args) {
 module.exports = {
   CONFIG_FILE, MODEL_HINTS, PLATFORMS, DEFAULT_CONFIG, TOOLS,
   startScriptFor: (cfg, p) => startScript(cfg, p === undefined ? DEFAULT_PROMPT(cfg) : p),
-  hostLogins, importLogin, ensureVolumes,
+  hostLogins, importLogin, ensureVolumes, syncCodexLogin,
   loadConfig, saveConfig, setKey, validate, init, apply, build, login, loginStatus, repo, start, status, openTerminal, dockerOk, DEFAULT_PROMPT,
 };

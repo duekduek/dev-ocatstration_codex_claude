@@ -347,20 +347,20 @@
       <p class="desc">한도는 모델이 아니라 계정(도구) 단위라서 Claude ⇄ Codex로 넘깁니다. 원래 도구가 초기화되면 다음 턴부터 1순위로 돌아오고, 둘 다 차면 먼저 초기화되는 쪽까지 기다렸다가 자동으로 이어갑니다. 끄면 전환 없이 초기화까지 기다립니다.</p>
       <div class="models" id="fallbackBoxes">
         <div class="model-box">
-          <h3>Claude로 넘길 때</h3>
-          <select id="fbClaudeTool" hidden><option value="claude">Claude</option></select>
-          <label for="fbClaudeModel">모델 <span id="fbClaudeSrc"></span></label>
-          <select id="fbClaudeModel"></select>
-          <div id="fbClaudeReasoningBox"><label for="fbClaudeReasoning" style="margin-top:10px">추론 강도</label><select id="fbClaudeReasoning"></select></div>
-          <p class="desc" id="fbClaudeDesc" hidden></p><span id="fbClaudeVerify" hidden></span>
+          <h3>기획 담당이 넘어갈 때 <span class="muted" id="fbPlannerTo"></span></h3>
+          <select id="fbPlannerTool" hidden><option value="claude">Claude</option><option value="codex">Codex</option></select>
+          <label for="fbPlannerModel">모델 <span id="fbPlannerSrc"></span></label>
+          <select id="fbPlannerModel"></select>
+          <div id="fbPlannerReasoningBox"><label for="fbPlannerReasoning" style="margin-top:10px">추론 강도</label><select id="fbPlannerReasoning"></select></div>
+          <p class="desc" id="fbPlannerDesc" hidden></p><span id="fbPlannerVerify" hidden></span>
         </div>
         <div class="model-box">
-          <h3>Codex로 넘길 때</h3>
-          <select id="fbCodexTool" hidden><option value="codex">Codex</option></select>
-          <label for="fbCodexModel">모델 <span id="fbCodexSrc"></span></label>
-          <select id="fbCodexModel"></select>
-          <div id="fbCodexReasoningBox"><label for="fbCodexReasoning" style="margin-top:10px">추론 강도</label><select id="fbCodexReasoning"></select></div>
-          <p class="desc" id="fbCodexDesc" hidden></p><span id="fbCodexVerify" hidden></span>
+          <h3>개발 담당이 넘어갈 때 <span class="muted" id="fbDeveloperTo"></span></h3>
+          <select id="fbDeveloperTool" hidden><option value="claude">Claude</option><option value="codex">Codex</option></select>
+          <label for="fbDeveloperModel">모델 <span id="fbDeveloperSrc"></span></label>
+          <select id="fbDeveloperModel"></select>
+          <div id="fbDeveloperReasoningBox"><label for="fbDeveloperReasoning" style="margin-top:10px">추론 강도</label><select id="fbDeveloperReasoning"></select></div>
+          <p class="desc" id="fbDeveloperDesc" hidden></p><span id="fbDeveloperVerify" hidden></span>
         </div>
       </div>
     </section>
@@ -545,17 +545,29 @@ async function loadRole(role, want, refresh) {
   $(role + "Verify").textContent = "";
 }
 // 2순위(한도 소진 시 넘겨받는 도구)의 모델/추론 강도: config.fallback.<도구>
-const FB_ROLES = { claude: "fbClaude", codex: "fbCodex" };
+// 담당별 2순위: 각 담당은 자기 도구의 반대편으로 넘어간다. 저장: config.fallbackRole.<담당> = { tool, model, reasoning }
+const FB_ROLES = { planner: "fbPlanner", developer: "fbDeveloper" };
+const OTHER_TOOL = { claude: "codex", codex: "claude" };
+let fbSaved = {};
+function loadFb(role) {
+  const r = FB_ROLES[role], to = OTHER_TOOL[$(role + "Tool").value];
+  $(r + "Tool").value = to;
+  $(r + "To").textContent = `→ ${to === "claude" ? "Claude" : "Codex"}`;
+  const own = fbSaved.role && fbSaved.role[role];
+  const want = own && own.tool === to ? own : (fbSaved.tool || {})[to] || {};
+  loadRole(r, { model: "", reasoning: "", ...want });
+}
 function applyModelValues(c) {
+  fbSaved = { role: c.fallbackRole || {}, tool: c.fallback || {} };
   for (const r of ROLES) { $(r + "Tool").value = c[r].tool || meta.defaults[r].tool; loadRole(r, c[r]); }
   $("limitFallback").checked = c.limitFallback !== false;
   $("fallbackBoxes").hidden = !$("limitFallback").checked;
-  for (const [tool, r] of Object.entries(FB_ROLES)) loadRole(r, { model: "", reasoning: "", ...((c.fallback || {})[tool] || {}) });
+  for (const role of ROLES) loadFb(role);
 }
 $("limitFallback").onchange = () => { $("fallbackBoxes").hidden = !$("limitFallback").checked; };
 for (const r of Object.values(FB_ROLES)) $(r + "Model").onchange = () => fillLevels(r);
 for (const r of ROLES) {
-  $(r + "Tool").onchange = () => loadRole(r, null);
+  $(r + "Tool").onchange = () => { loadRole(r, null); loadFb(r); };
   $(r + "Model").onchange = () => { fillLevels(r); $(r + "Verify").textContent = ""; };
 }
 document.querySelectorAll("[data-reload]").forEach((b) => b.onclick = () => {
@@ -586,7 +598,8 @@ function readForm() {
   return { name: $("name").value.trim(), platform: $("platform").value, specFile: $("specFile").value.trim(),
     planner: roleValue("planner"), developer: roleValue("developer"),
     limitFallback: $("limitFallback").checked,
-    fallback: Object.fromEntries(Object.entries(FB_ROLES).map(([tool, r]) => [tool, { model: $(r + "Model").value, reasoning: $(r + "Reasoning").value }])),
+    fallback: fbSaved.tool || {},
+    fallbackRole: Object.fromEntries(Object.entries(FB_ROLES).map(([role, r]) => [role, { tool: $(r + "Tool").value, model: $(r + "Model").value, reasoning: $(r + "Reasoning").value }])),
     autoApprove: $("autoApprove").checked, autoContinue: $("autoContinue").checked,
     git: { visibility: $("visibility").value, pushOn: $("pushOn").value, buildCheck: $("buildCheck").checked } };
 }

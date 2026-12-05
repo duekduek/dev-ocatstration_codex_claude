@@ -27,7 +27,9 @@ function exhaustedUntil(tool) { const x = load()[tool]; return x && x.until > Da
 const EFFORTS = { claude: ["low", "medium", "high", "xhigh", "max"], codex: ["low", "medium", "high", "xhigh"] };
 function swapRole(cfg, role) {
   const r = cfg[role], to = OTHER[r.tool];
-  const fb = (cfg.fallback && cfg.fallback[to]) || {};
+  // 담당별 2순위(cfg.fallbackRole.<담당>)가 넘겨받는 도구용으로 저장돼 있으면 그것을, 아니면 도구별 공통값
+  const own = cfg.fallbackRole && cfg.fallbackRole[role];
+  const fb = (own && own.tool === to ? own : null) || (cfg.fallback && cfg.fallback[to]) || {};
   const reasoning = EFFORTS[to].includes(r.reasoning) ? r.reasoning : "xhigh";
   return { tool: to, model: fb.model || "", reasoning: fb.reasoning || reasoning, swappedFrom: r.tool };
 }
