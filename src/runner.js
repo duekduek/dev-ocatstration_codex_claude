@@ -169,6 +169,7 @@ function qaAnswer(st, text, how) {
 }
 
 function push(st, ev) {
+  if (ev.src === "planner" && ev.kind === "command" && ev.status === "running") devToolCheck(st, ev.text);
   // 질의에 대한 [답변] 메시지는 진행 피드가 아니라 질의 탭으로 보낸다
   if (st.qaActive && ev.src === "planner" && ev.kind === "message" && !ev.sub && /\[답변\]/.test(ev.text || "")) {
     return qaAnswer(st, ev.text.slice(ev.text.indexOf("[답변]") + 4));
@@ -343,6 +344,23 @@ function buildArgs(cfg, st, prompt, build) {
 
 // 역할 도구가 한도 때문에 바뀌었거나 원래대로 돌아왔으면 기획 담당에게 알릴 안내문
 const TOOL_NAME = { claude: "Claude", codex: "Codex" };
+// 기획이 개발 담당이 아닌 도구로 구현 작업자를 직접 띄우는지 감시한다 (문서의 개발 명령이 낡았거나 기획이 임의로 바꾼 경우)
+const DEV_RUN = { codex: /codexs+(?:[^|;&]*s)?exec/, claude: /claudes+(?:[^|;&]*s)?(?:-p|--print)/ };
+function devToolCheck(st, cmd) {
+  if (!st.cfg || !cmd) return;
+  const want = fallback.effective(st.cfg).developer.tool;
+  const other = want === "claude" ? "codex" : "claude";
+  if (!DEV_RUN[other].test(cmd) || DEV_RUN[want].test(cmd)) return;
+  if (!st.wrongDev) push(st, { src: "system", kind: "system", text: `기획이 개발 담당(${TOOL_NAME[want]}) 대신 ${TOOL_NAME[other]}로 작업자를 직접 실행했습니다. 다음 기획 차례에 바로잡도록 알립니다.` });
+  st.wrongDev = (st.wrongDev || 0) + 1;
+}
+function wrongDevNote(st, eff) {
+  if (!st.wrongDev) return "";
+  const n = st.wrongDev; st.wrongDev = 0;
+  const want = eff.developer.tool, other = want === "claude" ? "codex" : "claude";
+  return `[알림] 지난 차례에 ${TOOL_NAME[other]} 작업자를 직접 실행했다(${n}회). 구현·수정은 반드시 개발 담당(${TOOL_NAME[want]})에게 아래 개발 명령으로 맡겨라. ${TOOL_NAME[other]} 실행 명령으로 작업자를 띄우지 마라. ${PLANNER_DOC_NAME}의 개발 명령이 이와 다르면 문서를 이 명령으로 고쳐라:
+${devCmd(eff, "<작업 내용>")}`;
+}
 function swapNote(st, cfg, eff) {
   const prev = st.applied || { planner: cfg.planner.tool, developer: cfg.developer.tool };
   st.applied = { planner: eff.planner.tool, developer: eff.developer.tool };
