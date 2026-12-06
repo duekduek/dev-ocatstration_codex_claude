@@ -403,6 +403,22 @@ async function verifyLimits(dir, st) {
   return freed;
 }
 const LIMIT_RECHECK = 15 * 60000;
+// 2순위 도구로 교대 중일 때: 30분마다 원래 도구가 실제로 풀렸는지 백그라운드로 확인 → 풀렸으면 기록을 지워 다음 턴부터 원래대로
+const SWAP_RECHECK = 30 * 60000;
+function recheckSwapped(dir, st, eff) {
+  const orig = [...new Set(["planner", "developer"].map((r) => eff[r].swappedFrom).filter(Boolean))];
+  if (!orig.length) { st.swapCheckedAt = 0; return; }
+  if (!st.swapCheckedAt) { st.swapCheckedAt = Date.now(); return; } // 막 교대한 직후는 건너뜀
+  if (st.swapChecking ||Date.now() - (st.swapCheckedAt || 0) < SWAP_RECHECK) return;
+  st.swapChecking = true; st.swapCheckedAt = Date.now();
+  (async () => {
+    if (orig.includes("codex")) require("./core").syncCodexLogin({ log: (t) => push(st, { src: "system", kind: "system", text: t }) });
+    for (const t of orig) {
+      if (!fallback.exhaustedUntil(t)) continue;
+      if (await toolAvailable(dir, t)) { clearLimit(t); push(st, { src: "system", kind: "system", text: `${TOOL_NAME[t]} 한도가 기록보다 일찍 풀린 것을 확인 → 다음 턴부터 원래 도구로 돌아갑니다` }); }
+    }
+  })().catch(() => {}).finally(() => { st.swapChecking = false; });
+}
 
 // 기획 담당이 쓸 도구가 모두 한도에 걸려 있으면: 먼저 실제로 확인하고, 정말 막혀 있으면
 // 풀리는 시각까지 기다리되 그 사이에도 15분마다 다시 확인해서 풀리면 바로 이어간다
@@ -486,6 +502,7 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   if (wait) { if (qa) { st.queue.unshift(raw); const e = st.qa.find((x) => x.id === st.qaActive); if (e) e.status = "queued"; st.qaActive = null; saveQa(st); } else if (user) st.queue.unshift(prompt); waitForReset(dir, cfg, wait); return st; }
   clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null;
   const eff = fallback.effective(cfg);
+  recheckSwapped(dir, st, eff);
   // 오래 쉬어 캐시가 사라진 큰 대화는 다시 올리지 않고 새 대화로 시작 (인계: 마지막 메시지·최근 질의·문서)
   const rc = rotCfg(cfg);
   if (rc && sessionFor(st, eff.planner.tool)) {
