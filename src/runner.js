@@ -345,7 +345,7 @@ function buildArgs(cfg, st, prompt, build) {
 // 역할 도구가 한도 때문에 바뀌었거나 원래대로 돌아왔으면 기획 담당에게 알릴 안내문
 const TOOL_NAME = { claude: "Claude", codex: "Codex" };
 // 기획이 개발 담당이 아닌 도구로 구현 작업자를 직접 띄우는지 감시한다 (문서의 개발 명령이 낡았거나 기획이 임의로 바꾼 경우)
-const DEV_RUN = { codex: /codexs+(?:[^|;&]*s)?exec/, claude: /claudes+(?:[^|;&]*s)?(?:-p|--print)/ };
+const DEV_RUN = { codex: /\bcodex\s+(?:[^|;&]*\s)?exec\b/, claude: /\bclaude\s+(?:[^|;&]*\s)?(?:-p|--print)\b/ };
 function devToolCheck(st, cmd) {
   if (!st.cfg || !cmd) return;
   const want = fallback.effective(st.cfg).developer.tool;
@@ -353,6 +353,30 @@ function devToolCheck(st, cmd) {
   if (!DEV_RUN[other].test(cmd) || DEV_RUN[want].test(cmd)) return;
   if (!st.wrongDev) push(st, { src: "system", kind: "system", text: `기획이 개발 담당(${TOOL_NAME[want]}) 대신 ${TOOL_NAME[other]}로 작업자를 직접 실행했습니다. 다음 기획 차례에 바로잡도록 알립니다.` });
   st.wrongDev = (st.wrongDev || 0) + 1;
+}
+// 설정의 개발 담당이 바뀌어도 기획 문서는 사람/AI가 고친 파일이라 다시 만들지 않는다.
+// 그래서 문서 속 개발 명령 줄만 지금 설정(한도 교대 전 원래 값)에 맞게 바꿔 둔다.
+const DEV_LINE = [
+  /codex exec --json.*?--dangerously-bypass-approvals-and-sandbox (?:resume (<[^>]+>|\S+) )?"([^"]*)"/,
+  /claude -p "([^"]*)"(?: --resume (<[^>]+>|\S+))?/,
+];
+function syncDevDoc(dir, st, cfg) {
+  const f = path.join(dir, PLANNER_DOC_NAME);
+  let text; try { text = fs.readFileSync(f, "utf8"); } catch { return; }
+  let n = 0;
+  const out = text.split("\n").map((l) => {
+    if (!/^\s*mkdir -p \.devagent && /.test(l)) return l;
+    let task, resume, m;
+    if ((m = l.match(DEV_LINE[0]))) { resume = m[1]; task = m[2]; }
+    else if ((m = l.match(DEV_LINE[1]))) { task = m[1]; resume = m[2]; }
+    else return l;
+    const next = l.match(/^\s*/)[0] + devCmd(cfg, task, resume);
+    if (next !== l) n++;
+    return next;
+  });
+  if (!n) return;
+  fs.writeFileSync(f, out.join("\n"));
+  push(st, { src: "system", kind: "system", text: `${PLANNER_DOC_NAME}의 개발 명령 ${n}곳을 현재 설정(개발 담당 ${TOOL_NAME[cfg.developer.tool]})에 맞게 고쳤습니다.` });
 }
 function wrongDevNote(st, eff) {
   if (!st.wrongDev) return "";
@@ -550,6 +574,7 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null;
   const eff = fallback.effective(cfg);
   recheckSwapped(dir, st, eff);
+  syncDevDoc(dir, st, cfg);
   // 오래 쉬어 캐시가 사라진 큰 대화는 다시 올리지 않고 새 대화로 시작 (인계: 마지막 메시지·최근 질의·문서)
   const rc = rotCfg(cfg);
   if (rc && sessionFor(st, eff.planner.tool)) {
@@ -904,4 +929,4 @@ function view(dir, since = 0) {
   };
 }
 
-module.exports = { start, send, stop, reset, view, usage, toolAvailable, verifyLimits, runHostChecks };
+module.exports = { start, send, stop, reset, view, usage, toolAvailable, verifyLimits, runHostChecks, syncDevDoc, devToolCheck };
