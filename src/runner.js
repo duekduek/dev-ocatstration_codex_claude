@@ -403,6 +403,35 @@ async function verifyLimits(dir, st) {
   return freed;
 }
 const LIMIT_RECHECK = 15 * 60000;
+// ---------- PC 쪽 읽기 전용 확인 명령 ----------
+// 허용 목록은 저장소 밖 ~/.devagent/host-checks.json 에만 둔다 (기획 담당이 목록을 고칠 수 없게)
+// 형식: { "<프로젝트 경로>": { "<이름>": { "cmd": ["docker", "exec", ...], "desc": "설명" } } }
+const HOST_CHECKS_FILE = path.join(require("os").homedir(), ".devagent", "host-checks.json");
+function hostChecks(dir) {
+  const all = readJson(HOST_CHECKS_FILE, {});
+  const key = Object.keys(all).find((k) => path.resolve(k).toLowerCase() === path.resolve(dir).toLowerCase());
+  return key ? all[key] : {};
+}
+const hostCheckNames = (msg) => [...new Set([...String(msg || "").matchAll(/\[확인:\s*([\w-]+)\s*\]/g)].map((m) => m[1]))].slice(0, 5);
+async function runHostChecks(dir, st, names) {
+  const list = hostChecks(dir), parts = [];
+  for (const n of names) {
+    const c = list[n];
+    if (!c || !Array.isArray(c.cmd) || !c.cmd.length) { parts.push(`[${n}] 허용 목록에 없는 확인이다. 쓸 수 있는 것: ${Object.keys(list).join(", ") || "(없음)"}`); continue; }
+    push(st, { src: "system", kind: "system", text: `PC에서 확인 실행: ${n}` });
+    const r = await new Promise((res) => {
+      const p = spawn(c.cmd[0], c.cmd.slice(1), { cwd: dir, windowsHide: true });
+      let out = ""; const add = (d) => { if (out.length < 20000) out += d; };
+      p.stdout.on("data", add); p.stderr.on("data", add);
+      const t = setTimeout(() => { try { p.kill(); } catch {} out += "\n(시간 초과 60초)"; }, 60000);
+      p.on("close", (code) => { clearTimeout(t); res({ code, out }); });
+      p.on("error", (e) => { clearTimeout(t); res({ code: -1, out: String(e.message) }); });
+    });
+    const text = r.out.split("\n").filter((l) => !/RuntimeDirWarning|user_runtime_dir/.test(l)).join("\n").trim();
+    parts.push(`[${n}] 종료 코드 ${r.code}\n${trim(text, 6000)}`);
+  }
+  return `[devagent 확인 결과] 요청한 PC 쪽 확인을 실행했다. 결과를 보고 이어서 진행해.\n\n${parts.join("\n\n")}`;
+}
 // 2순위 도구로 교대 중일 때: 30분마다 원래 도구가 실제로 풀렸는지 백그라운드로 확인 → 풀렸으면 기록을 지워 다음 턴부터 원래대로
 const SWAP_RECHECK = 30 * 60000;
 function recheckSwapped(dir, st, eff) {
@@ -595,6 +624,13 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
       push(st, { src: "system", kind: "system", text: `기획 대화 맥락 약 ${man(ctx.tokens)} 토큰 — phase 경계에서 새 대화로 넘어가도록 알림` });
     }
     if (ctxNote) st.pendingNote = ctxNote; // 다음 턴(계속 진행·질의) 앞에 붙인다
+    // [확인: 이름] → PC에서 허용된 읽기 전용 확인 명령을 돌려 결과를 다음 턴에 넘긴다 (연속 5회까지)
+    const asks = hostCheckNames(msg);
+    if (asks.length && !/\[완료\]/.test(msg) && (st.hostCheckRuns || 0) < 5) {
+      st.hostCheckRuns = (st.hostCheckRuns || 0) + 1;
+      return runHostChecks(dir, st, asks).then((out) => { if (!st.stopping && !st.proc) safeTurn(dir, cfg, out, false); });
+    }
+    st.hostCheckRuns = 0;
     if (/\[완료\]/.test(msg)) { st.status = "done"; st.continues = 0; st.answerOnly = null; push(st, { src: "system", kind: "system", text: "모든 작업 완료" }); return; }
     if (st.queue.length) { const next = st.queue.shift(); return setImmediate(() => safeTurn(dir, cfg, next, true, "deliver")); }
     if (/\[질문\]/.test(msg)) { st.answerOnly = null; st.status = "waiting"; push(st, { src: "system", kind: "system", text: "기획 담당이 답변을 기다립니다" }); return; }
@@ -850,4 +886,4 @@ function view(dir, since = 0) {
   };
 }
 
-module.exports = { start, send, stop, reset, view, usage, toolAvailable, verifyLimits };
+module.exports = { start, send, stop, reset, view, usage, toolAvailable, verifyLimits, runHostChecks };
