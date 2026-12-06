@@ -108,6 +108,21 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
   .pill.running .dot { animation: pulse 1.2s infinite; }
   @keyframes pulse { 50% { opacity: .3; } }
+  .workers { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .workers:empty { display: none; }
+  .wk { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; background: var(--soft); font-size: 12.5px; cursor: pointer; min-width: 0; transition: border-color .15s; }
+  .wk:hover { border-color: var(--accent); }
+  .wk.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; background: var(--accent-soft); }
+  .wk .hd { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+  .wk .nm { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .wk .tl { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--line); white-space: nowrap; }
+  .wk .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted, #999); flex: none; }
+  .wk.busy .dot { background: var(--ok); animation: pulse 1.2s infinite; }
+  .wk.quiet .dot { background: var(--warn, #f59f00); animation: none; }
+  .wk.err .dot { background: #e03131; }
+  .wk .st { color: var(--muted, #888); font-size: 11.5px; white-space: nowrap; }
+  .wk .doing { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+  .wk-filter { font-size: 12px; margin: -4px 0 8px; }
   .now { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--soft); font-size: 13px; margin-bottom: 10px; display: flex; gap: 10px; align-items: baseline; min-width: 0; }
   .now .who { font-weight: 700; white-space: nowrap; }
   .now .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
@@ -262,6 +277,8 @@
         <div class="run-stats muted" id="runStats" style="font-size:12.5px;margin:4px 0"></div>
         <div class="limit-warn" id="limitWarn" hidden></div>
         <div class="now" id="now"><span class="who">지금</span><span class="what muted">작업 없음</span></div>
+        <div class="workers" id="workers"></div>
+        <div class="wk-filter muted" id="wkFilter" hidden></div>
         <div class="feed" id="feed"></div>
         <div class="feed-tools">
           <label><input type="checkbox" id="showDetail"> 명령·생각 자세히 보기</label>
@@ -812,13 +829,37 @@ function setStartLabel() {
 }
 const TOOLNAME = () => ({ planner: cfgCache ? (cfgCache.planner.tool === "claude" ? "Claude" : "Codex") : "기획", developer: cfgCache ? (cfgCache.developer.tool === "codex" ? "Codex" : "Claude") : "개발" });
 const TOOL_LABEL = { claude: "Claude", codex: "Codex" };
-const WHO = (src, tool) => { const t = TOOL_LABEL[tool]; return src === "planner" ? `기획 · ${t || TOOLNAME().planner}` : src === "developer" ? `개발 · ${t || TOOLNAME().developer}` : src === "user" ? "나" : ""; };
+const wkLabel = (n) => n === "개발" ? "개발" : String(n || "").replace(/^(claude|codex|dev)[-_]/, "");
+const WHO = (src, tool, worker) => { const t = TOOL_LABEL[tool]; return src === "planner" ? `기획 · ${t || TOOLNAME().planner}` : src === "developer" ? `개발 · ${t || TOOLNAME().developer}${worker && worker !== "개발" ? " · " + wkLabel(worker) : ""}` : src === "user" ? "나" : ""; };
+// 개발 작업자 카드: 병렬로 띄운 개발 담당을 각각 보여 주고, 누르면 그 작업자 기록만 본다
+let wkSel = null;
+const WK_QUIET = 5 * 60000;
+function renderWorkers(v) {
+  const ws = (v.workers || []).slice().sort((a, b) => (b.busy - a.busy) || (b.last - a.last)).slice(0, 8);
+  if (wkSel && !ws.some((w) => w.name === wkSel)) { wkSel = null; renderFeed(true); }
+  const now = Date.now();
+  $("workers").innerHTML = ws.length < 1 ? "" : ws.map((w) => {
+    const quiet = w.busy && now - w.last > WK_QUIET;
+    const cls = ["wk", w.busy ? (quiet ? "quiet" : "busy") : w.result === "오류" || w.result === "중단" ? "err" : "", wkSel === w.name ? "sel" : ""].join(" ");
+    const st = w.busy ? (quiet ? `${fmtDur(now - w.last)}째 출력 없음` : `작업 중${w.t0 ? " · " + fmtDur(now - w.t0) : ""}`) : `${w.result || "멈춤"} · ${ago(w.last)}`;
+    const d = w.doing ? (w.doing.kind === "file" ? "✎ " : w.doing.kind === "reading" ? "👁 " : w.doing.kind === "message" ? "💬 " : "› ") + w.doing.text : "";
+    return `<div class="${cls}" data-wk="${esc(w.name)}" title="눌러서 이 작업자 기록만 보기"><div class="hd"><span class="dot"></span><span class="nm">${esc(wkLabel(w.name))}</span><span class="tl">${esc(TOOL_LABEL[w.tool] || w.tool || "")}</span></div><div class="st">${esc(st)}</div><div class="doing" title="${esc(d)}">${esc(d) || "&nbsp;"}</div></div>`;
+  }).join("");
+  $("wkFilter").hidden = !wkSel;
+  if (wkSel) $("wkFilter").innerHTML = `<b>${esc(wkLabel(wkSel))}</b> 작업자 기록만 보는 중 · <a href="#" id="wkAll">전체 보기</a>`;
+}
+document.addEventListener("click", (e) => {
+  const c = e.target.closest && e.target.closest(".wk[data-wk]");
+  if (c) { wkSel = wkSel === c.dataset.wk ? null : c.dataset.wk; renderWorkers(lastRun || {}); renderFeed(true); return; }
+  if (e.target.id === "wkAll") { e.preventDefault(); wkSel = null; renderWorkers(lastRun || {}); renderFeed(true); }
+});
 const RUN_LABEL = { idle: ["대기", ""], running: ["작업 중", "running"], waiting: ["답변 기다리는 중", "waiting"], limit: ["한도 초기화 대기", "waiting"], starting: ["Docker 켜는 중", "running"], done: ["완료", "done"], error: ["오류", "error"] };
 
 function evHtml(e) {
   const detail = $("showDetail").checked, dev = $("showDev").checked;
   if (e.src === "developer" && !dev) return "";
-  const who = WHO(e.src, e.tool);
+  if (wkSel && (e.src !== "developer" || (e.worker || "개발") !== wkSel)) return "";
+  const who = WHO(e.src, e.tool, e.worker);
   // 개발 → 기획 질문 / 기획 → 개발 답변은 눈에 띄게
   if (e.kind === "message" && e.src === "developer" && /\[기획 질문\]/.test(e.text || "")) {
     if (!dev) return "";
@@ -910,7 +951,7 @@ function renderRun(v) {
   if (v.status === "running" && v.startedAt) sub.push(`이번 기획 턴 ${fmtDur(Date.now() - v.startedAt)}째`);
   if (v.devStartedAt) sub.push(`개발 세션 ${fmtDur(Date.now() - v.devStartedAt)}째`);
   if (v.queue && v.status === "running") sub.push(v.devBusy ? "개발 담당 작업이 끝나면 메시지 전달" : "메시지 전달 중");
-  renderStats(v); renderQa(v.qa);
+  renderStats(v); renderQa(v.qa); renderWorkers(v);
   if (v.continues) sub.push(`자동 계속 ${v.continues}회`);
   if (v.queue) sub.push(`보낼 메시지 ${v.queue}개 대기`);
   if (v.status === "error" && v.error) sub.push(v.error.slice(0, 120));

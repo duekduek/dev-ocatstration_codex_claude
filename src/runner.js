@@ -120,22 +120,41 @@ function tokenReport(st, f) {
   try { fs.writeFileSync(path.join(devDir(st.dir), "token-report.md"), md); } catch {}
 }
 // 개발 담당 세션 추적 (dev.jsonl): 시작/끝
+// 병렬 개발 담당은 로그 파일마다 작업자(worker) 하나로 따로 센다
 function devTrack(st, j) {
   st.devTool = /^(system|assistant|user|result|rate_limit_event|stream_event)$/.test(j.type) ? "claude" : "codex";
-  if (j.type === "thread.started") st.devThread = j.thread_id;
-  if (st.replaying) return;
-  st.devLast = Date.now();
+  const name = st.devWorker || "개발";
+  st.workers = st.workers || {};
+  const w = st.workers[name] = st.workers[name] || { name, tool: st.devTool, busy: false, t0: 0, last: 0, n: 0 };
+  // 도구는 파일 이름(claude-/codex-) 또는 처음 본 시작 줄로 정하고 바꾸지 않는다 (중간의 낯선 줄 하나로 바뀌지 않게)
+  const byName = /^(claude|codex)[-_]/.exec(name);
+  if (byName) w.tool = byName[1];
+  else if (j.type === "system" || j.type === "thread.started") w.tool = st.devTool;
+  st.devTool = w.tool;
+  if (j.type === "thread.started") { st.devThread = j.thread_id; w.thread = j.thread_id; }
+  if (j.type === "system" && j.session_id) w.thread = j.session_id;
   const startEv = (j.type === "system" && j.subtype === "init") || j.type === "turn.started";
   const endEv = j.type === "result" || j.type === "turn.completed" || j.type === "turn.failed";
+  if (st.replaying) { if (!endEv) w.busy = true; if (endEv) { w.busy = false; w.n++; w.result = j.type === "turn.failed" || j.is_error ? "오류" : "완료"; } return; }
+  st.devLast = w.last = Date.now();
   const tool = j.type === "system" || j.type === "result" ? "claude" : "codex";
-  if (startEv && !st.devCur) st.devCur = sessStart(tool);
-  if (startEv) st.devBusy = true;
+  if (startEv && !w.cur) { w.cur = sessStart(tool); w.t0 = Date.now(); }
+  if (startEv) w.busy = true;
   if (endEv) {
-    if (!st.devCur) st.devCur = sessStart(tool);
-    addTokens(st.devCur, j.usage, tool, st, st.devThread);
-    sessEnd(st, "developer", st.devCur, j.duration_ms, j.type === "turn.failed" || j.is_error ? "오류" : null);
-    st.devCur = null; st.devBusy = false;
+    if (!w.cur) w.cur = sessStart(tool);
+    addTokens(w.cur, j.usage, tool, st, w.thread || st.devThread);
+    const err = j.type === "turn.failed" || j.is_error;
+    sessEnd(st, "developer", w.cur, j.duration_ms, err ? "오류" : null);
+    w.cur = null; w.busy = false; w.n++; w.result = err ? "오류" : "완료";
   }
+  devSync(st);
+}
+// 작업자 중 하나라도 일하면 개발 중으로 본다
+function devSync(st) {
+  const ws = Object.values(st.workers || {});
+  st.devBusy = ws.some((w) => w.busy);
+  const cur = ws.filter((w) => w.cur).sort((a, b) => a.cur.t0 - b.cur.t0)[0];
+  st.devCur = cur ? cur.cur : null;
 }
 
 // ---------- 사용자 질의 / 답변 (.devagent/qa.json) ----------
@@ -177,6 +196,9 @@ function push(st, ev) {
   // 실제로 말한 도구를 표시 (한도로 임시 전환된 경우 설정과 다를 수 있다)
   if (!ev.tool && ev.src === "planner") ev.tool = st.planCur?.tool || st.applied?.planner;
   else if (!ev.tool && ev.src === "developer") ev.tool = st.devTool;
+  if (ev.src === "developer" && st.devWorker && !ev.worker) ev.worker = st.devWorker;
+  const wk = ev.src === "developer" && ev.worker && st.workers && st.workers[ev.worker];
+  if (wk && ["command", "file", "reading", "subagent", "message"].includes(ev.kind)) wk.doing = { kind: ev.kind, text: trim(ev.text || ev.path || "", 160), ts: ev.ts || Date.now() };
   ev.ts = ev.ts || Date.now();
   ev.seq = ++st.seq;
   st.events.push(ev);
@@ -281,16 +303,38 @@ function setSession(st, tool, id) {
 const sessionFor = (st, tool) => st.session?.byTool?.[tool] || (st.session?.tool === tool && st.session.id) || null;
 
 // ---------- 개발 담당 로그(.devagent/dev.jsonl) 추적 ----------
-const devOffsets = new Map();
+// 기획이 병렬 작업자 로그를 다른 이름(.devagent/claude-phase118.jsonl 등)으로 남겨도 각각 작업자로 따라간다
+const devOffsets = new Map(); // 로그 파일 경로 → 읽은 위치
+const DEV_SKIP = /^(activity|session|stats|qa|ctx|token-log)\b/;
+const DEV_RECENT = 3 * 3600e3;
+const DEV_REPLAY = 30 * 60000;
+const workerName = (f) => { const b = path.basename(f, ".jsonl"); return b === "dev" ? "개발" : b; };
+function devFiles(st) {
+  const d = devDir(st.dir);
+  let names = []; try { names = fs.readdirSync(d).filter((n) => n.endsWith(".jsonl") && !DEV_SKIP.test(n)); } catch {}
+  const now = Date.now();
+  return names.map((n) => path.join(d, n)).filter((f) => devOffsets.has(f) || path.basename(f) === "dev.jsonl" || now - mtimeOf(f) < DEV_RECENT);
+}
 function pollDev(st) {
-  const f = path.join(devDir(st.dir), "dev.jsonl");
+  const init = !st.devInit; st.devInit = true;
+  for (const f of devFiles(st)) {
+    st.devWorker = workerName(f);
+    try { pollDevFile(st, f, init); } finally { st.devWorker = null; }
+  }
+  maybeInterrupt(st);
+}
+function pollDevFile(st, f, init) {
   if (!fs.existsSync(f)) return;
   const size = fs.statSync(f).size;
-  let off = devOffsets.get(st.dir);
-  const first = off === undefined;
-  if (first) off =Math.max(0, size - 200 * 1024); // 처음엔 마지막 200KB만
+  let off = devOffsets.get(f);
+  // devagent를 켤 때 이미 있던 파일은 지난 기록(마지막 200KB만 다시 읽음), 켠 뒤 새로 생긴 파일은 처음부터 새 작업
+  const first = off === undefined && init;
+  const main = path.basename(f) === "dev.jsonl";
+  // 켤 때 30분 넘게 조용한 작업자 로그는 다시 읽지 않는다 (끝난 일로 보고 다음 줄부터만 따라감)
+  if (first && !main && Date.now() - mtimeOf(f) > DEV_REPLAY) { devOffsets.set(f, size); return; }
+  if (off === undefined) off = init ? Math.max(0, size - (main ? 200 : 40) * 1024) : 0;
   if (size < off) off = 0;
-  if (size === off) return;
+  if (size === off) { devOffsets.set(f, off); return; }
   const fd = fs.openSync(f, "r");
   const buf = Buffer.alloc(size - off);
   fs.readSync(fd, buf, 0, buf.length, off);
@@ -298,10 +342,12 @@ function pollDev(st) {
   const text = buf.toString("utf8");
   const lastNl = text.lastIndexOf("\n");
   if (lastNl < 0) return;
-  devOffsets.set(st.dir, off + Buffer.byteLength(text.slice(0, lastNl + 1)));
+  devOffsets.set(f, off + Buffer.byteLength(text.slice(0, lastNl + 1)));
   st.replaying = first; // 처음 읽는 지난 기록의 한도 메시지는 이미 지난 일이라 무시
   try { for (const l of text.slice(0, lastNl).split("\n")) feed(st, "developer", null, l); } finally { st.replaying = false; }
-  maybeInterrupt(st);
+  const w = st.workers && st.workers[st.devWorker];
+  // 마지막 출력 시각은 파일 기준 (지난 기록을 다시 읽은 경우에도 맞게)
+  if (w) { w.last = mtimeOf(f) || Date.now(); if (first) { w.t0 = 0; if (Date.now() - w.last > DEV_STALE) w.busy = false; devSync(st); } }
 }
 
 // 실행 중에 사용자 메시지가 들어오면: 개발 담당이 일하는 중이 아닐 때 기획 턴을 멈추고 바로 전달한다
@@ -624,7 +670,8 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
     const interrupted = st.interrupting; st.interrupting = false;
     if (st.qaActive && !st.limitHit && !st.stopping && !interrupted) qaAnswer(st, st.lastMessage, "턴 마지막 메시지");
     sessEnd(st, "planner", st.planCur, 0, st.stopping ? "중지" : interrupted ? "메시지로 중단" : null); st.planCur = null;
-    if (st.devCur) { sessEnd(st, "developer", st.devCur, 0, "중단"); st.devCur = null; }
+    for (const w of Object.values(st.workers || {})) if (w.cur) { sessEnd(st, "developer", w.cur, 0, "중단"); w.cur = null; w.busy = false; w.result = "중단"; }
+    st.devCur = null;
     st.devBusy = false;
     // 끊긴 턴에서 아직 답하지 못한 질의는 대기열 맨 앞으로 되돌린다 (다음 질의에 밀려 묻히지 않게)
     if (interrupted && st.qaActive) {
@@ -925,6 +972,9 @@ function view(dir, since = 0) {
     current: st.current, seq: st.seq, resumeAt: st.resumeAt || null,
     stats: loadStats(st), qa: loadQa(st).slice(-60), devBusy: !!st.devBusy, devStartedAt: st.devCur ? st.devCur.t0 : null,
     swapped: ["planner", "developer"].filter((r) => st.applied && st.applied[r] !== (st.cfgTools || {})[r]).map((r) => `${r === "planner" ? "기획" : "개발"}: ${TOOL_NAME[st.applied[r]]}로 임시 전환`).join(", "),
+    // 15분 넘게 출력이 없는 작업자는 끝났거나 끊긴 것으로 본다 (재시작으로 죽은 작업자 등)
+    workers: Object.values(st.workers || {}).filter((w) => Date.now() - (w.last || 0) < DEV_RECENT)
+      .map(({ cur, ...w }) => ({ ...w, busy: w.busy && Date.now() - w.last < DEV_STALE, t0: cur ? cur.t0 : w.t0 })),
     events: st.events.filter((e) => e.seq > since).slice(-300),
   };
 }
