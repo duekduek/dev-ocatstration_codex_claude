@@ -831,6 +831,13 @@ const TOOLNAME = () => ({ planner: cfgCache ? (cfgCache.planner.tool === "claude
 const TOOL_LABEL = { claude: "Claude", codex: "Codex" };
 const wkLabel = (n) => n === "개발" ? "개발" : String(n || "").replace(/^(claude|codex|dev)[-_]/, "");
 const WHO = (src, tool, worker) => { const t = TOOL_LABEL[tool]; return src === "planner" ? `기획 · ${t || TOOLNAME().planner}` : src === "developer" ? `개발 · ${t || TOOLNAME().developer}${worker && worker !== "개발" ? " · " + wkLabel(worker) : ""}` : src === "user" ? "나" : ""; };
+// 기록 줄의 시각: 오늘은 시:분, 다른 날은 월/일 시:분
+function evTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts), now = new Date();
+  const hm = d.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return d.toDateString() === now.toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
 // 개발 작업자 카드: 병렬로 띄운 개발 담당을 각각 보여 주고, 누르면 그 작업자 기록만 본다
 let wkSel = null;
 const WK_QUIET = 5 * 60000;
@@ -859,7 +866,7 @@ function evHtml(e) {
   const detail = $("showDetail").checked, dev = $("showDev").checked;
   if (e.src === "developer" && !dev) return "";
   if (wkSel && (e.src !== "developer" || (e.worker || "개발") !== wkSel)) return "";
-  const who = WHO(e.src, e.tool, e.worker);
+  const who = [WHO(e.src, e.tool, e.worker), evTime(e.ts)].filter(Boolean).join(" · ");
   // 개발 → 기획 질문 / 기획 → 개발 답변은 눈에 띄게
   if (e.kind === "message" && e.src === "developer" && /\[기획 질문\]/.test(e.text || "")) {
     if (!dev) return "";
