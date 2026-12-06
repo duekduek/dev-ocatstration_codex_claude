@@ -199,7 +199,8 @@ function push(st, ev) {
   if (ev.src === "developer" && st.devWorker && !ev.worker) ev.worker = st.devWorker;
   const wk = ev.src === "developer" && ev.worker && st.workers && st.workers[ev.worker];
   if (wk && ["command", "file", "reading", "subagent", "message"].includes(ev.kind)) wk.doing = { kind: ev.kind, text: trim(ev.text || ev.path || "", 160), ts: ev.ts || Date.now() };
-  ev.ts = ev.ts || Date.now();
+  // 지난 기록을 다시 읽을 때는 지금 시각이 아니라 그 로그 파일의 마지막 수정 시각을 붙인다
+  ev.ts = ev.ts || (st.replaying && st.replayTs) || Date.now();
   ev.seq = ++st.seq;
   st.events.push(ev);
   if (st.events.length > MAX_EVENTS) st.events.splice(0, st.events.length - MAX_EVENTS);
@@ -344,6 +345,7 @@ function pollDevFile(st, f, init) {
   if (lastNl < 0) return;
   devOffsets.set(f, off + Buffer.byteLength(text.slice(0, lastNl + 1)));
   st.replaying = first; // 처음 읽는 지난 기록의 한도 메시지는 이미 지난 일이라 무시
+  st.replayTs = first ? mtimeOf(f) : 0;
   try { for (const l of text.slice(0, lastNl).split("\n")) feed(st, "developer", null, l); } finally { st.replaying = false; }
   const w = st.workers && st.workers[st.devWorker];
   // 마지막 출력 시각은 파일 기준 (지난 기록을 다시 읽은 경우에도 맞게)
