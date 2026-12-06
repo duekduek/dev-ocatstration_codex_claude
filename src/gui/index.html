@@ -284,6 +284,7 @@
           <label><input type="checkbox" id="showDetail"> 명령·생각 자세히 보기</label>
           <label><input type="checkbox" id="showDev" checked> 개발 담당 작업 보기</label>
           <label title="턴이 끝나면 확인 없이 자동으로 계속 진행"><input type="checkbox" id="autoContinue" checked> 자동 계속 진행</label>
+          <label title="켜면: 한도가 찬 도구 대신 다른 도구(Claude↔Codex)로 바로 이어감. 끄면: 다른 도구로 넘기지 않고 한도가 풀릴 때까지 기다렸다가 같은 도구로 이어감"><input type="checkbox" id="fbQuick" checked> 한도 차면 다른 도구로 넘기기</label>
         </div>
         <div class="chat" id="chatBox">
           <textarea id="chatInput" placeholder="기획 담당에게 메시지 (Enter 보내기, Shift+Enter 줄바꿈)"></textarea>
@@ -609,6 +610,7 @@ function fill(cfg) {
   $("buildCheck").checked = c.git.buildCheck; $("specFile").value = c.specFile;
   $("autoApprove").checked = c.autoApprove !== false;
   $("autoContinue").checked = c.autoContinue !== false;
+  $("fbQuick").checked = c.limitFallback !== false;
   applyModelValues(c);
 }
 function readForm() {
@@ -997,9 +999,12 @@ async function runAction(action, text) {
 // 자동 계속 진행 토글은 설정에 저장
 async function saveToggles() {
   if (!cfgCache) return;
-  if ((cfgCache.autoContinue !== false) === $("autoContinue").checked) return;
-  const r = await api("/api/save", { dir: dir(), config: { ...cfgCache, autoContinue: $("autoContinue").checked } });
+  const ac = $("autoContinue").checked, fb = $("fbQuick").checked;
+  if ((cfgCache.autoContinue !== false) === ac && (cfgCache.limitFallback !== false) === fb) return;
+  const r = await api("/api/save", { dir: dir(), config: { ...cfgCache, autoContinue: ac, limitFallback: fb } });
   cfgCache = r.config;
+  $("limitFallback").checked = fb; $("fallbackBoxes").hidden = !fb;
+  log(fb ? "한도가 차면 다른 도구로 넘겨 이어갑니다" : "한도가 차면 다른 도구로 넘기지 않고 풀릴 때까지 기다립니다");
 }
 $("btnStart").onclick = () => { if (dirty) return alert("문서 탭에서 편집 중인 내용을 먼저 저장하세요."); runAction("start"); };
 $("btnStop").onclick = () => runAction("stop");
@@ -1007,7 +1012,7 @@ $("btnReset").onclick = () => { if (confirm("기획 담당과의 대화를 새�
 $("chatSend").onclick = () => { const t = $("chatInput").value.trim(); if (!t) return; $("chatInput").value = ""; runAction("send", t); };
 $("chatInput").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("chatSend").click(); } };
 $("showDetail").onchange = $("showDev").onchange = () => renderFeed(true);
-$("autoContinue").onchange = () => saveToggles().catch((e) => log(e.message));
+$("autoContinue").onchange = $("fbQuick").onchange = () => saveToggles().catch((e) => log(e.message));
 
 // ---------- 사용량 ----------
 const resetIn = (t) => { if (!t) return ""; const m = Math.max(0, Math.round((t - Date.now()) / 60000)); return m < 60 ? `${m}분 후 초기화` : m < 1440 ? `${Math.floor(m / 60)}시간 ${m % 60}분 후 초기화` : `${Math.floor(m / 1440)}일 ${Math.floor((m % 1440) / 60)}시간 후 초기화`; };

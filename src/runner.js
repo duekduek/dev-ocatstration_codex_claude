@@ -547,18 +547,19 @@ function waitForReset(dir, cfg, until) {
   st.status = "limit"; st.resumeAt = until;
   const resume = () => { clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null; if (st.status === "limit") safeTurn(dir, cfg, nextPrompt(st), false); };
   const check = async (first) => {
+    cfg = liveCfg(dir, cfg);
     if (st.status !== "limit" || st.limitChecking) return;
     st.limitChecking = true;
     let freed = [];
     try { freed = await verifyLimits(dir, st); } catch {} finally { st.limitChecking = false; }
     if (st.status !== "limit") return;
     if (freed.length || !fallback.waitUntil(cfg)) return resume();
-    if (first) push(st, { src: "system", kind: "system", text: `Claude·Codex 모두 사용량 한도 소진(실제 확인함) → ${fallback.hhmm(until)}에 자동으로 이어서 진행합니다. 그 전에도 15분마다 다시 확인합니다` });
+    if (first) push(st, { src: "system", kind: "system", text: `${cfg.limitFallback === false ? TOOL_NAME[cfg.planner.tool] + " 사용량 한도 소진(다른 도구로 넘기지 않음 설정)" : "Claude·Codex 모두 사용량 한도 소진"}(실제 확인함) → ${fallback.hhmm(until)}에 자동으로 이어서 진행합니다. 그 전에도 15분마다 다시 확인합니다` });
     const left = until - Date.now();
     if (left > LIMIT_RECHECK + 60000) st.resumeTimer = setTimeout(() => check(false), LIMIT_RECHECK);
     else st.resumeTimer = setTimeout(resume, Math.max(0, left) + 60000);
   };
-  push(st, { src: "system", kind: "system", text: "Claude·Codex 모두 한도 기록이 있어 실제로 사용 가능한지 확인합니다…" });
+  push(st, { src: "system", kind: "system", text: cfg.limitFallback === false ? "한도 기록이 있어 실제로 사용 가능한지 확인합니다(다른 도구로 넘기지 않고 대기)…" : "Claude·Codex 모두 한도 기록이 있어 실제로 사용 가능한지 확인합니다…" });
   check(true);
 }
 // 한도로 끊긴 턴을 다시 돌릴 때: 답만 하던 중이었으면 그 메시지를 다시, 아니면 계속 진행
@@ -737,7 +738,15 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   });
   return st;
 }
+// 화면 토글(자동 계속·한도 시 넘기기)은 실행 중에 바꿔도 다음 턴부터 바로 적용
+function liveCfg(dir, cfg) {
+  let live = null;
+  try { live = require("./core").loadConfig(dir); } catch {}
+  if (!live) return cfg;
+  return { ...cfg, autoContinue: live.autoContinue, limitFallback: live.limitFallback };
+}
 function safeTurn(dir, cfg, prompt, user, qa) {
+  cfg = liveCfg(dir, cfg);
   try { runTurn(dir, cfg, prompt, { user, qa }); }
   catch (e) { const st = state(dir); st.status = "error"; st.error = e.message; push(st, { src: "system", kind: "error", text: e.message }); }
 }
