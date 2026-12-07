@@ -545,7 +545,8 @@ function waitForReset(dir, cfg, until) {
   const st = state(dir);
   clearTimeout(st.resumeTimer);
   st.status = "limit"; st.resumeAt = until;
-  const resume = () => { clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null; if (st.status === "limit") safeTurn(dir, cfg, nextPrompt(st), false); };
+  const resume = () => { clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null; if (st.status === "limit") { st.continues = 0; safeTurn(dir, cfg, nextPrompt(st), false); } };
+  const dev = () => !fallback.waitUntil(cfg) && fallback.devWaitUntil(cfg);
   const check = async (first) => {
     cfg = liveCfg(dir, cfg);
     if (st.status !== "limit" || st.limitChecking) return;
@@ -553,13 +554,14 @@ function waitForReset(dir, cfg, until) {
     let freed = [];
     try { freed = await verifyLimits(dir, st); } catch {} finally { st.limitChecking = false; }
     if (st.status !== "limit") return;
-    if (freed.length || !fallback.waitUntil(cfg)) return resume();
-    if (first) push(st, { src: "system", kind: "system", text: `${cfg.limitFallback === false ? TOOL_NAME[cfg.planner.tool] + " 사용량 한도 소진(다른 도구로 넘기지 않음 설정)" : "Claude·Codex 모두 사용량 한도 소진"}(실제 확인함) → ${fallback.hhmm(until)}에 자동으로 이어서 진행합니다. 그 전에도 15분마다 다시 확인합니다` });
+    if (freed.length || !fallback.blockedUntil(cfg)) return resume();
+    until = fallback.blockedUntil(cfg) || until;
+    if (first) push(st, { src: "system", kind: "system", text: `${dev() ? "개발 담당 " + TOOL_NAME[cfg.developer.tool] + " 사용량 한도 소진 — 기획도 헛돌지 않고 대기" : cfg.limitFallback === false ? TOOL_NAME[cfg.planner.tool] + " 사용량 한도 소진(다른 도구로 넘기지 않음 설정)" : "Claude·Codex 모두 사용량 한도 소진"}(실제 확인함) → ${fallback.hhmm(until)}에 자동으로 이어서 진행합니다. 그 전에도 15분마다 다시 확인합니다` });
     const left = until - Date.now();
     if (left > LIMIT_RECHECK + 60000) st.resumeTimer = setTimeout(() => check(false), LIMIT_RECHECK);
     else st.resumeTimer = setTimeout(resume, Math.max(0, left) + 60000);
   };
-  push(st, { src: "system", kind: "system", text: cfg.limitFallback === false ? "한도 기록이 있어 실제로 사용 가능한지 확인합니다(다른 도구로 넘기지 않고 대기)…" : "Claude·Codex 모두 한도 기록이 있어 실제로 사용 가능한지 확인합니다…" });
+  push(st, { src: "system", kind: "system", text: dev() ? "개발 담당 도구에 한도 기록이 있어 실제로 사용 가능한지 확인합니다(풀릴 때까지 기획도 대기)…" : cfg.limitFallback === false ? "한도 기록이 있어 실제로 사용 가능한지 확인합니다(다른 도구로 넘기지 않고 대기)…" : "Claude·Codex 모두 한도 기록이 있어 실제로 사용 가능한지 확인합니다…" });
   check(true);
 }
 // 한도로 끊긴 턴을 다시 돌릴 때: 답만 하던 중이었으면 그 메시지를 다시, 아니면 계속 진행
@@ -727,6 +729,8 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
     if (/\[완료\]/.test(msg)) { st.status = "done"; st.continues = 0; st.answerOnly = null; push(st, { src: "system", kind: "system", text: "모든 작업 완료" }); return; }
     if (st.queue.length) { const next = st.queue.shift(); return setImmediate(() => safeTurn(dir, cfg, next, true, "deliver")); }
     if (/\[질문\]/.test(msg)) { st.answerOnly = null; st.status = "waiting"; push(st, { src: "system", kind: "system", text: "기획 담당이 답변을 기다립니다" }); return; }
+    // 개발 담당 도구가 한도로 막혔으면 기획이 "못 한다"만 반복하며 자동 계속 횟수를 쓰지 않게, 풀릴 때까지 기다렸다가 자동 재개
+    if (!st.answerOnly) { const dw = fallback.devWaitUntil(cfg); if (dw) return waitForReset(dir, cfg, dw); }
     // 멈춰 있을 때 보낸 메시지(진행 상황 질문 등)는 답만 하고 멈춘다 — 자동 "계속 진행"이 새 작업을 시작하지 않게
     if (st.answerOnly) { st.answerOnly = null; st.status = "idle"; push(st, { src: "system", kind: "system", text: "답변 완료 (이어서 진행하려면 ▶ 버튼)" }); return; }
     if (cfg.autoContinue !== false && st.continues < (cfg.maxAutoContinue || 40)) {

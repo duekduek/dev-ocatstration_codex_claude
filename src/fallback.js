@@ -50,7 +50,17 @@ function waitUntil(cfg) {
   return a && b ? Math.min(a, b) : 0;
 }
 
+// 개발 담당이 쓸 도구가 막혀 개발을 진행할 수 없으면 풀리는 시각, 아니면 0
+// (넘기기 끔: 개발 도구만 막혀도 대기 / 넘기기 켬: 두 도구 모두 막혔을 때만)
+function devWaitUntil(cfg) {
+  const t = cfg.developer.tool, a = exhaustedUntil(t), b = exhaustedUntil(OTHER[t]);
+  if (cfg.limitFallback === false) return a;
+  return a && b ? Math.min(a, b) : 0;
+}
+// 기획 또는 개발이 한도로 막혀 기다려야 하면 그 시각
+const blockedUntil = (cfg) => waitUntil(cfg) || devWaitUntil(cfg);
+
 const isLimitText = (s) => LIMIT_TEXT.test(String(s || ""));
 const hhmm = (ms) => new Date(ms).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
-module.exports = { LIMITS_FILE, OTHER, markExhausted, clear, exhaustedUntil, effective, waitUntil, isLimitText, hhmm };
+module.exports = { LIMITS_FILE, OTHER, markExhausted, clear, exhaustedUntil, effective, waitUntil, devWaitUntil, blockedUntil, isLimitText, hhmm };
