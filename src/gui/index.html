@@ -110,6 +110,9 @@
   @keyframes pulse { 50% { opacity: .3; } }
   .workers { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-bottom: 10px; }
   .workers:empty { display: none; }
+  .wk-bar { display: flex; gap: 12px; align-items: center; font-size: 12.5px; margin: 0 0 8px; }
+  .wk-bar:empty { display: none; }
+  .wk-bar a { color: inherit; text-decoration: underline dotted; cursor: pointer; }
   .wk { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; background: var(--soft); font-size: 12.5px; cursor: pointer; min-width: 0; transition: border-color .15s; }
   .wk:hover { border-color: var(--accent); }
   .wk.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; background: var(--accent-soft); }
@@ -277,6 +280,7 @@
         <div class="run-stats muted" id="runStats" style="font-size:12.5px;margin:4px 0"></div>
         <div class="limit-warn" id="limitWarn" hidden></div>
         <div class="now" id="now"><span class="who">지금</span><span class="what muted">작업 없음</span></div>
+        <div class="wk-bar muted" id="wkBar"></div>
         <div class="workers" id="workers"></div>
         <div class="wk-filter muted" id="wkFilter" hidden></div>
         <div class="feed" id="feed"></div>
@@ -847,7 +851,15 @@ function renderWorkers(v) {
   const ws = (v.workers || []).slice().sort((a, b) => (b.busy - a.busy) || (b.last - a.last)).slice(0, 8);
   if (wkSel && !ws.some((w) => w.name === wkSel)) { wkSel = null; renderFeed(true); }
   const now = Date.now();
-  $("workers").innerHTML = ws.length < 1 ? "" : ws.map((w) => {
+  // 작업 중(또는 선택한) 카드만 펼치고, 끝난 카드는 한 줄로 접는다 — 최신 글이 위에서 바로 보이게
+  const hideAll = localStorage.getItem("wkHideAll") === "1", showDone = localStorage.getItem("wkShowDone") === "1";
+  const done = ws.filter((w) => !w.busy && w.name !== wkSel);
+  const shown = hideAll ? [] : ws.filter((w) => w.busy || w.name === wkSel || showDone);
+  const busyN = ws.length - done.length;
+  $("wkBar").innerHTML = ws.length < 1 ? "" : hideAll
+    ? `<a data-wkt="all">개발 작업자 ${ws.length}개 (작업 중 ${busyN}) ▸ 펼치기</a>`
+    : [done.length ? `<a data-wkt="done">완료된 작업자 ${done.length}개 ${showDone ? "▾ 접기" : "▸ 펼치기"}</a>` : "", `<a data-wkt="all">작업자 카드 모두 접기</a>`].filter(Boolean).join("");
+  $("workers").innerHTML = shown.length < 1 ? "" : shown.map((w) => {
     const quiet = w.busy && now - w.last > WK_QUIET;
     const cls = ["wk", w.busy ? (quiet ? "quiet" : "busy") : w.result === "오류" || w.result === "중단" ? "err" : "", wkSel === w.name ? "sel" : ""].join(" ");
     const st = w.busy ? (quiet ? `${fmtDur(now - w.last)}째 출력 없음` : `작업 중${w.t0 ? " · " + fmtDur(now - w.t0) : ""}`) : `${w.result || "멈춤"} · ${ago(w.last)}`;
@@ -860,6 +872,8 @@ function renderWorkers(v) {
 document.addEventListener("click", (e) => {
   const c = e.target.closest && e.target.closest(".wk[data-wk]");
   if (c) { wkSel = wkSel === c.dataset.wk ? null : c.dataset.wk; renderWorkers(lastRun || {}); renderFeed(true); return; }
+  const t = e.target.closest && e.target.closest("[data-wkt]");
+  if (t) { const k = t.dataset.wkt === "all" ? "wkHideAll" : "wkShowDone"; localStorage.setItem(k, localStorage.getItem(k) === "1" ? "0" : "1"); renderWorkers(lastRun || {}); return; }
   if (e.target.id === "wkAll") { e.preventDefault(); wkSel = null; renderWorkers(lastRun || {}); renderFeed(true); }
 });
 const RUN_LABEL = { idle: ["대기", ""], running: ["작업 중", "running"], waiting: ["답변 기다리는 중", "waiting"], limit: ["한도 초기화 대기", "waiting"], starting: ["Docker 켜는 중", "running"], done: ["완료", "done"], error: ["오류", "error"] };
