@@ -371,6 +371,89 @@ const INTERRUPT_NOTE = "[사용자 메시지] 진행 중이던 네 턴을 사용
 // ---------- 실행 ----------
 const CONTINUE_MSG = "계속 진행해. 사용자에게 진행 여부를 묻지 말고 다음 단계로 바로 진행해. 꼭 사용자 결정이 필요할 때만 마지막 줄에 [질문]을 붙여 물어보고, 모든 phase가 끝나면 마지막 줄에 [완료]를 써.";
 
+// ---------- 백그라운드 작업 ([대기: 이름]) ----------
+// 기획 담당이 개발 세션·CI 대기·긴 시험을 턴 안에서 기다리면 그동안 호출마다 대화 전체를 다시 읽어 사용량이 크게 는다.
+// 그래서 오래 걸리는 명령은 .devagent/jobs/<이름>.sh 로 맡기고 [대기: 이름]으로 턴을 끝내게 한다.
+// devagent는 그 스크립트를 기획 컨테이너와 별개인 컨테이너에서 돌리고, 모두 끝나면 결과를 들고 기획을 다시 깨운다.
+const JOB_RE = /\[대기:\s*([^\]]+)\]/;
+const jobNames = (msg) => { const m = JOB_RE.exec(String(msg || "")); return m ? [...new Set(m[1].split(/[,\s]+/).filter((n) => /^[\w.-]{1,40}$/.test(n)))].slice(0, 8) : []; };
+const jobsDir = (dir) => path.join(devDir(dir), "jobs");
+const jobCname = (cfg, n) => `devagent-job-${slug(cfg.name)}-${n}`.toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
+const jobsPending = (st) => !!(st.jobs && Object.values(st.jobs.items).some((j) => !j.done));
+const JOB_POLL = 15000;
+function startJobs(dir, cfg, st, names) {
+  const jd = jobsDir(dir), started = [], missing = [];
+  for (const n of names) {
+    if (st.jobs && st.jobs.items[n] && !st.jobs.items[n].done) continue; // 이미 기다리는 중
+    if (!fs.existsSync(path.join(jd, n + ".sh"))) { missing.push(`${n}(.devagent/jobs/${n}.sh 없음)`); continue; }
+    for (const ext of [".exit", ".out"]) try { fs.unlinkSync(path.join(jd, n + ext)); } catch {}
+    const c = jobCname(cfg, n);
+    spawnSync("docker", ["rm", "-f", c], { encoding: "utf8" });
+    const wrap = `bash .devagent/jobs/${n}.sh > .devagent/jobs/${n}.out 2>&1; echo $? > .devagent/jobs/${n}.exit`;
+    const r = spawnSync("docker", ["compose", "run", "-d", "--rm", "-T", "--name", c, "dev", "bash", "-lc", wrap], { cwd: dir, encoding: "utf8" });
+    if (r.status !== 0) { missing.push(`${n}(실행 실패: ${(r.stderr || "").trim().split("\n").pop()})`); continue; }
+    st.jobs = st.jobs || { items: {} };
+    st.jobs.items[n] = { t0: Date.now(), done: false };
+    started.push(n);
+  }
+  if (started.length) push(st, { src: "system", kind: "system", text: `백그라운드 작업 시작: ${started.join(", ")}` });
+  return { started, missing };
+}
+function jobTail(dir, n, lines = 30, max = 2500) {
+  let t = ""; try { t = fs.readFileSync(path.join(jobsDir(dir), n + ".out"), "utf8"); } catch {}
+  t = t.trimEnd().split("\n").slice(-lines).join("\n");
+  return t.length > max ? "…" + t.slice(-max) : t;
+}
+function jobReport(dir, items) {
+  const now = Date.now();
+  const parts = Object.entries(items).map(([n, j]) => {
+    const min = Math.round(((j.t1 || now) - j.t0) / 60000);
+    const head = j.done ? `- ${n}: 끝남 · 종료 코드 ${j.code} · ${min}분` : `- ${n}: ⏱ ${min}분째 실행 중 (시간 초과로 먼저 알림, 계속 돌고 있음)`;
+    const tail = jobTail(dir, n);
+    return `${head}\n  출력 마지막 부분 (전체: .devagent/jobs/${n}.out):\n\`\`\`\n${tail || "(출력 없음)"}\n\`\`\``;
+  });
+  return `[대기 결과] 맡긴 백그라운드 작업 결과다.\n${parts.join("\n")}\n\n결과를 확인하고 이어서 진행해. 다시 오래 걸리는 일은 .devagent/jobs/<이름>.sh 로 맡기고 [대기: 이름]으로 턴을 끝낸다.`;
+}
+function waitJobs(dir, cfg) {
+  const st = state(dir);
+  st.status = "jobs"; st.answerOnly = null;
+  const names = Object.entries(st.jobs.items).filter(([, j]) => !j.done).map(([n]) => n);
+  push(st, { src: "system", kind: "system", text: `백그라운드 작업 대기: ${names.join(", ")} — 끝나면 기획을 다시 깨웁니다 (그동안 기획은 쉼)` });
+  clearInterval(st.jobTimer);
+  const limit = (cfg.jobTimeoutMin || 120) * 60000;
+  st.jobTimer = setInterval(() => {
+    if (st.proc) return; // 사용자 메시지로 기획이 돌고 있으면 그 턴이 끝난 뒤 다시 판단
+    if (!st.jobs) { clearInterval(st.jobTimer); st.jobTimer = null; return; }
+    try { pollDev(st); } catch {}
+    const items = st.jobs.items; let pending = 0, timedOut = false;
+    for (const [n, j] of Object.entries(items)) {
+      if (j.done) continue;
+      const ex = path.join(jobsDir(dir), n + ".exit");
+      if (fs.existsSync(ex)) { j.done = true; j.code = fs.readFileSync(ex, "utf8").trim() || "?"; j.t1 = Date.now(); continue; }
+      const ps = spawnSync("docker", ["ps", "--filter", "name=^/" + jobCname(cfg, n) + "$", "--format", "{{.State}}"], { encoding: "utf8" });
+      if (!(ps.stdout || "").trim() && Date.now() - j.t0 > 30000) { j.done = true; j.code = "알 수 없음(컨테이너가 사라짐)"; j.t1 = Date.now(); continue; }
+      if (Date.now() - j.t0 > limit && !j.reported) { timedOut = true; j.reported = true; }
+      pending++;
+    }
+    if (pending && !timedOut) return;
+    clearInterval(st.jobTimer); st.jobTimer = null;
+    const report = jobReport(dir, items);
+    for (const [n, j] of Object.entries(items)) if (j.done) delete items[n];
+    if (!Object.keys(items).length) st.jobs = null;
+    if (st.status !== "jobs") { st.pendingNote = (st.pendingNote ? st.pendingNote + "\n\n" : "") + report; return; } // 중지·질문 대기 중이면 다음 턴에 붙인다
+    st.continues = 0; // 기다린 작업의 결과로 이어가는 턴은 자동 계속 횟수에 넣지 않는다
+    push(st, { src: "system", kind: "system", text: "백그라운드 작업 끝 — 결과를 들고 기획을 다시 깨웁니다" });
+    safeTurn(dir, cfg, report, false);
+  }, JOB_POLL);
+}
+function stopJobs(dir, st) {
+  clearInterval(st.jobTimer); st.jobTimer = null;
+  if (!st.jobs) return;
+  const cfg = st.cfg || {};
+  for (const n of Object.keys(st.jobs.items)) if (cfg.name) spawnSync("docker", ["rm", "-f", jobCname(cfg, n)], { encoding: "utf8" });
+  st.jobs = null;
+}
+
 function buildArgs(cfg, st, prompt, build) {
   const p = cfg.planner;
   const name = `devagent-planner-${slug(cfg.name)}`;
@@ -729,9 +812,17 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
       return runHostChecks(dir, st, asks).then((out) => { if (!st.stopping && !st.proc) safeTurn(dir, cfg, out, false); });
     }
     st.hostCheckRuns = 0;
+    // [대기: 이름] → .devagent/jobs/<이름>.sh 를 별도 컨테이너에서 돌리고, 끝날 때까지 기획을 쉬게 한다
+    { const jn = jobNames(msg);
+      if (jn.length && !/\[완료\]/.test(msg)) {
+        const { missing } = startJobs(dir, cfg, st, jn);
+        if (missing.length) st.pendingNote = (st.pendingNote ? st.pendingNote + "\n\n" : "") + `[대기 실패] ${missing.join(", ")} — 스크립트를 .devagent/jobs/<이름>.sh 로 만든 뒤 다시 [대기: 이름]으로 끝내거나, 짧은 명령이면 직접 실행해.`;
+      } }
     if (/\[완료\]/.test(msg)) { st.status = "done"; st.continues = 0; st.answerOnly = null; push(st, { src: "system", kind: "system", text: "모든 작업 완료" }); return; }
     if (st.queue.length) { const next = st.queue.shift(); return setImmediate(() => safeTurn(dir, cfg, next, true, "deliver")); }
     if (/\[질문\]/.test(msg)) { st.answerOnly = null; st.status = "waiting"; push(st, { src: "system", kind: "system", text: "기획 담당이 답변을 기다립니다" }); return; }
+    // 맡긴 백그라운드 작업이 아직 돌고 있으면(새로 맡겼거나, 기다리는 중 사용자 메시지에 답한 턴) 자동 계속 대신 다시 기다린다
+    if (jobsPending(st)) return waitJobs(dir, cfg);
     // 개발 담당 도구가 한도로 막혔으면 기획이 "못 한다"만 반복하며 자동 계속 횟수를 쓰지 않게, 풀릴 때까지 기다렸다가 자동 재개
     // 답만 하는 턴(멈춰 있을 때 보낸 메시지)도 개발 도구가 한도로 막혔으면 멈추지 않고 풀릴 때까지 기다렸다가 자동 재개한다
     { const dw = fallback.devWaitUntil(cfg); if (dw) { st.answerOnly = null; return waitForReset(dir, cfg, dw); } }
@@ -831,6 +922,7 @@ function stop(dir) {
   saveQa(st);
   clearTimeout(st.resumeTimer); st.resumeTimer = null; st.resumeAt = null;
   if (st.status === "limit") st.status = "idle";
+  if (st.jobs || st.jobTimer) { stopJobs(dir, st); if (st.status === "jobs") st.status = "idle"; push(st, { src: "system", kind: "system", text: "백그라운드 작업 중지" }); }
   if (st.startingDocker) { st.startingDocker = false; st.status = "idle"; push(st, { src: "system", kind: "system", text: "중지됨 (Docker Desktop은 켜진 채로 둡니다)" }); }
   if (st.proc) { st.stopping = true; spawnSync("docker", ["stop", "-t", "3", st.containerName], { encoding: "utf8" }); try { st.proc.kill(); } catch {} }
   else st.status = "idle";
@@ -998,4 +1090,4 @@ function view(dir, since = 0) {
   };
 }
 
-module.exports = { start, send, stop, reset, view, usage, toolAvailable, verifyLimits, runHostChecks, syncDevDoc, devToolCheck };
+module.exports = { start, send, stop, reset, view, usage, toolAvailable, verifyLimits, runHostChecks, syncDevDoc, devToolCheck, _jobs: { jobNames, startJobs, jobReport, jobCname, jobsPending } };
