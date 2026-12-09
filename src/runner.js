@@ -733,7 +733,8 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
     if (st.queue.length) { const next = st.queue.shift(); return setImmediate(() => safeTurn(dir, cfg, next, true, "deliver")); }
     if (/\[질문\]/.test(msg)) { st.answerOnly = null; st.status = "waiting"; push(st, { src: "system", kind: "system", text: "기획 담당이 답변을 기다립니다" }); return; }
     // 개발 담당 도구가 한도로 막혔으면 기획이 "못 한다"만 반복하며 자동 계속 횟수를 쓰지 않게, 풀릴 때까지 기다렸다가 자동 재개
-    if (!st.answerOnly) { const dw = fallback.devWaitUntil(cfg); if (dw) return waitForReset(dir, cfg, dw); }
+    // 답만 하는 턴(멈춰 있을 때 보낸 메시지)도 개발 도구가 한도로 막혔으면 멈추지 않고 풀릴 때까지 기다렸다가 자동 재개한다
+    { const dw = fallback.devWaitUntil(cfg); if (dw) { st.answerOnly = null; return waitForReset(dir, cfg, dw); } }
     // 멈춰 있을 때 보낸 메시지(진행 상황 질문 등)는 답만 하고 멈춘다 — 자동 "계속 진행"이 새 작업을 시작하지 않게
     if (st.answerOnly) { st.answerOnly = null; st.status = "idle"; push(st, { src: "system", kind: "system", text: "답변 완료 (이어서 진행하려면 ▶ 버튼)" }); return; }
     if (cfg.autoContinue !== false && st.continues < (cfg.maxAutoContinue || 40)) {
