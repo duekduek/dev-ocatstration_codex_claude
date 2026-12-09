@@ -105,6 +105,8 @@ function devCmd(cfg, task, resume) {
   return `${pre}claude -p ${q(task)}${rs}${m}${e} --permission-mode bypassPermissions --output-format stream-json --verbose 2>&1 | tee -a .devagent/dev.jsonl | jq -rR 'fromjson? | select(.type=="result") | "\\(.result)\\n[개발 세션: \\(.session_id)]"'`;
 }
 
+// 오래 걸리는 일을 [대기: 이름]으로 맡기게 하는 지침 (설정 backgroundJobs: false 면 넣지 않음)
+const JOBS_DOC = "## 오래 걸리는 일은 맡기고 턴을 끝낸다 (중요 — 사용량 절약)\n\n기획 담당이 턴 안에서 결과를 기다리면, 그동안의 확인 명령마다 대화 전체를 다시 읽어 사용량이 크게 는다. 그래서 **몇 분 이상 걸리는 일은 직접 기다리지 않는다.**\n- 대상: 개발 담당 호출(구현·수정·이어서 하기), `gh run watch` 같은 CI 대기, 전체 테스트·브라우저(E2E) 시험, 그 밖에 5분 넘게 걸릴 명령.\n- 방법:\n  1. 그 명령을 그대로 `.devagent/jobs/<이름>.sh`에 쓴다(프로젝트 루트 기준, worktree면 맨 앞에 `cd .devagent/wt/<이름>`). 이름은 영문·숫자·`-`·`_`만.\n  2. progress.json 등 상태를 먼저 기록하고, 메시지 **마지막 줄에 `[대기: 이름]`**을 쓴다. 여러 개를 동시에 돌리려면 `[대기: a, b]`.\n  3. devagent가 각 스크립트를 별도 컨테이너에서 실행한다. **모두 끝나면** 종료 코드와 출력 마지막 30줄을 다음 턴 첫 메시지(`[대기 결과]`)로 보낸다. 전체 출력은 `.devagent/jobs/<이름>.out`.\n- 개발 명령은 원래 최종 답과 `[개발 세션: <id>]`만 출력하므로 그대로 쓰면 된다. 테스트는 마지막에 요약이 나오게 한다.\n- 기다리는 동안 사용자 메시지가 오면 답만 하고 `[대기: ...]` 없이 끝내도 된다(작업이 남아 있으면 devagent가 계속 기다린다). 같은 일을 다시 맡기지 않는다.\n- 1~2분 안에 끝나는 명령(빌드 확인, 단위 테스트 일부, git 등)은 지금처럼 직접 실행한다.\n- 시간 초과(기본 120분)가 나면 아직 돌고 있다는 결과가 먼저 온다. 상황을 보고 `[대기: 같은 이름]`으로 계속 기다리거나 판단한다.\n- 이어서 진행할 때(▶, 새 대화) 맡겨 둔 작업이 있었으면 `.devagent/jobs/*.exit`·`*.out`부터 확인한다.\n- 예:\n  ```bash\n  mkdir -p .devagent/jobs\n  cat > .devagent/jobs/phase12.sh <<'SH'\n  <위 개발 명령>\n  SH\n  ```\n  메시지 마지막 줄: `[대기: phase12]`\n\n";
 const PLANNER_DOC = "docs/agents/PLANNER.md";
 const DEVELOPER_DOC = "docs/agents/DEVELOPER.md";
 const DEV_PREFIX = `${DEVELOPER_DOC}의 개발자 규칙을 따라라.`;
@@ -213,7 +215,7 @@ ${step5}
   - 한쪽 결과가 다른 쪽의 입력이 아니다 (앞 phase 위에 쌓이는 작업은 순서대로).
   - 같은 포트·DB·임시 파일을 쓰는 실행/테스트가 겹치지 않는다 (겹치면 포트·DB 이름을 다르게 지시).
 - 애매하면 늘리지 않는다 (합치는 비용이 더 클 수 있다). 사용 한도는 기준으로 삼지 않는다 — 끊겨도 아래처럼 이어서 한다.
-- 방법: 작업마다 git worktree를 따로 만들고, 그 폴더에서 개발 명령을 백그라운드로 실행한 뒤 모두 기다린다.
+- 방법: 작업마다 git worktree를 따로 만들고, 그 폴더에서 개발 명령을 백그라운드로 실행한 뒤 모두 기다린다${cfg.backgroundJobs === false ? "" : " (아래 예의 & / wait 대신 작업마다 .devagent/jobs/<이름>.sh 를 만들고 [대기: a, b]로 끝낸다 — \"오래 걸리는 일은 맡기고 턴을 끝낸다\" 참고)"}.
   \`\`\`bash
   git worktree add .devagent/wt/<이름> -b dev/<이름>
   (cd .devagent/wt/<이름> && <위 개발 명령>) > .devagent/wt/<이름>.out 2>&1 &
@@ -238,7 +240,7 @@ ${step5}
   3. 메시지 **마지막 줄에 \`[새 대화]\`**를 쓴다. 다음 차례는 새 기획 세션이 이 문서와 handoff.md·PLAN.md·progress.json을 읽고 이어간다.
 - **자동 전환**: devagent가 대화 크기를 잰다. 기준을 넘으면 "phase 경계에서 넘어가라", 상한을 넘으면 "지금 바로 넘어가라"는 알림이 온다. 알림을 받으면 위 방법대로 handoff.md를 쓰고 \`[새 대화]\`로 끝낸다. 오래 쉰 뒤에는 devagent가 직접 새 대화로 시작하고, 첫 메시지에 이전 대화의 마지막 메시지와 최근 질의를 붙인다.
 
-## PC 쪽 확인 (컨테이너 밖)
+${cfg.backgroundJobs === false ? "" : JOBS_DOC}## PC 쪽 확인 (컨테이너 밖)
 
 - 기획 담당 컨테이너에서는 시범 서버 같은 다른 컨테이너·PC 상태를 볼 수 없다. **이런 확인을 사용자에게 부탁하지 말고** 메시지 끝에 \`[확인: 이름]\`을 쓴다 (여러 개 가능). devagent가 PC에서 실행해 결과를 다음 턴 첫 메시지로 넘긴다.
 - 읽기 전용 확인만 있다. 쓸 수 있는 이름은 사용자가 PC에서 정한다(예: \`pilot-status\`, \`pilot-logs\`, \`healthz\`). 없는 이름을 쓰면 결과에 사용 가능한 목록이 온다.
