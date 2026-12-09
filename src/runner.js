@@ -357,6 +357,8 @@ function pollDevFile(st, f, init) {
 const DEV_STALE = 15 * 60000;
 function maybeInterrupt(st) {
   if (!st.proc || !st.queue.length || st.interrupting || st.stopping) return;
+  // 끊고 전달하는 턴 자체는 다시 끊지 않는다 — 대기 메시지가 여러 개면 같은 메시지를 무한히 되돌려 보내는 루프가 된다
+  if (st.delivering) return;
   if (st.cfg && st.cfg.interruptOnMessage === false) return;
   if (st.devBusy && Date.now() - (st.devLast || 0) < DEV_STALE) return;
   st.interrupting = true;
@@ -616,6 +618,7 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
   const st = state(dir);
   if (st.proc) throw new Error("이미 실행 중입니다");
   if (qa === "deliver") qaDeliver(st);
+  st.delivering = qa === "deliver";
   const raw = prompt;
   if (qa) { push(st, { src: "user", kind: "qa-sent", text: trim(prompt.replace(INTERRUPT_NOTE, ""), 200) }); prompt = QA_PRE + prompt; }
   else if (user) push(st, { src: "user", kind: "message", text: trim(prompt) });
@@ -672,7 +675,7 @@ function runTurn(dir, cfg, prompt, { user, build, qa } = {}) {
     st.proc = null;
     pollDev(st); // 개발 담당의 한도 소진도 이번 턴 안에 반영
     refreshUsage(dir, { probe: false }); // 턴이 끝날 때마다 사용량 기록 다시 읽기
-    const interrupted = st.interrupting; st.interrupting = false;
+    const interrupted = st.interrupting; st.interrupting = false; st.delivering = false;
     if (st.qaActive && !st.limitHit && !st.stopping && !interrupted) qaAnswer(st, st.lastMessage, "턴 마지막 메시지");
     sessEnd(st, "planner", st.planCur, 0, st.stopping ? "중지" : interrupted ? "메시지로 중단" : null); st.planCur = null;
     for (const w of Object.values(st.workers || {})) if (w.cur) { sessEnd(st, "developer", w.cur, 0, "중단"); w.cur = null; w.busy = false; w.result = "중단"; }
